@@ -66,7 +66,14 @@ def handle_webhook(session: Session, title: str, status: str, reason: "str | Non
     """Matches the SABnzbd script's reported title back to a Release (same
     raw_title convention ABR-arr already uses: the NZB filename SABnzbd
     reports is, in practice, the release title Prowlarr gave us).
+
+    Confirmed live 2026-12-20: SAB_FILENAME (what the script sends) is the
+    uploaded NZB's own filename, .nzb extension included, while raw_title
+    never has one - strip it or every webhook call silently "matches
+    nothing" despite reporting a 200.
     """
+    if title.lower().endswith(".nzb"):
+        title = title[: -len(".nzb")]
     release = session.query(Release).filter(Release.raw_title == title).one_or_none()
     if not release:
         return {"status": "ignored", "reason": "no matching release found", "title": title}
