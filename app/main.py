@@ -4,7 +4,7 @@ from sqlalchemy import func
 
 from app import crawl
 from app.categories import CURATED_CATEGORIES
-from app.db import SessionLocal, init_db
+from app.db import Base, SessionLocal, engine, init_db
 from app.models import Book
 
 app = FastAPI(title="Tomefinder")
@@ -23,6 +23,18 @@ def health() -> dict[str, str]:
 @app.get("/categories")
 def categories() -> list[str]:
     return CURATED_CATEGORIES
+
+
+@app.post("/admin/reset-db")
+def reset_db() -> dict:
+    """Drops and recreates all tables. Added 2026-12-19 for the google_books_id
+    column addition - create_all() doesn't alter existing tables, and this is
+    still test data, not the real catalog pull. Never call this once the real
+    crawl has real data worth keeping.
+    """
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    return {"status": "reset"}
 
 
 @app.post("/admin/crawl/ingest")
