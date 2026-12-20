@@ -49,16 +49,18 @@ def iter_ebook_releases(
         offset += PAGE_SIZE
 
 
-def grab(download_url: str, client: httpx.Client) -> None:
-    """Fetches a release's own downloadUrl, which is Prowlarr's own proxy
-    endpoint (apikey already embedded in it) - hitting it is what makes
-    Prowlarr pull the release and forward it to the mapped download client
-    under the category mapping configured on that client.
+def fetch_nzb(download_url: str, client: httpx.Client) -> bytes:
+    """Fetches a release's own downloadUrl and returns the raw NZB bytes.
 
-    Confirmed live 2026-12-19: this proxy endpoint 301s straight to the
-    actual indexer's getnzb URL rather than streaming the NZB itself, and
-    httpx doesn't follow redirects by default - follow_redirects=True is
-    required or the grab never actually reaches the indexer.
+    Confirmed live 2026-12-20: hitting this URL does NOT make Prowlarr push
+    the release to its own configured download client - that download
+    client config only matters for Sonarr/Radarr-style consumers. This
+    endpoint is a pure proxy that redirects (301) straight to the actual
+    indexer's getnzb URL and streams back the NZB file itself. httpx doesn't
+    follow redirects by default, so follow_redirects=True is required or the
+    fetch never reaches the indexer. The caller is responsible for handing
+    these bytes to the download client directly (see app.sabnzbd_client).
     """
     resp = client.get(download_url, timeout=60.0, follow_redirects=True)
     resp.raise_for_status()
+    return resp.content
