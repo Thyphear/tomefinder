@@ -112,6 +112,7 @@ def list_books(
     has_summary: bool = False,
     has_cover: bool = False,
     limit: int = 50,
+    offset: int = 0,
 ):
     session = SessionLocal()
     try:
@@ -128,18 +129,22 @@ def list_books(
             query = query.filter(Book.summary.isnot(None), Book.summary != "")
         if has_cover:
             query = query.filter(Book.cover_url.isnot(None), Book.cover_url != "")
-        books = query.order_by(Book.id.desc()).limit(limit).all()
-        return [
-            {
-                "id": b.id,
-                "title": b.title,
-                "author": b.author,
-                "cover_url": b.cover_url,
-                "category": b.category,
-                "confidence": b.confidence,
-            }
-            for b in books
-        ]
+        total = query.count()
+        books = query.order_by(Book.id.desc()).offset(offset).limit(limit).all()
+        return {
+            "total": total,
+            "books": [
+                {
+                    "id": b.id,
+                    "title": b.title,
+                    "author": b.author,
+                    "cover_url": b.cover_url,
+                    "category": b.category,
+                    "confidence": b.confidence,
+                }
+                for b in books
+            ],
+        }
     finally:
         session.close()
 
@@ -415,6 +420,24 @@ INDEX_HTML = """<!DOCTYPE html>
   .grab-area button:disabled { opacity: 0.5; cursor: default; }
   .grab-area .status-text { font-size: 13px; color: var(--muted); }
   .empty { padding: 60px 32px; text-align: center; color: var(--muted); }
+  .pagination {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 28px 32px 40px;
+  }
+  .pagination button {
+    background: var(--panel);
+    border: 1px solid #333744;
+    color: var(--text);
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .pagination button:disabled { opacity: 0.4; cursor: default; }
+  .pagination span { color: var(--muted); font-size: 13px; }
 </style>
 </head>
 <body>
@@ -431,6 +454,11 @@ INDEX_HTML = """<!DOCTYPE html>
   </header>
   <div class="count" id="count"></div>
   <div class="grid" id="grid"></div>
+  <div class="pagination">
+    <button id="prevPage">&larr; Prev</button>
+    <span id="pageInfo"></span>
+    <button id="nextPage">Next &rarr;</button>
+  </div>
 
   <div class="overlay" id="overlay">
     <div class="modal">
@@ -460,6 +488,12 @@ const matchedOnly = document.getElementById('matchedOnly');
 const summaryOnly = document.getElementById('summaryOnly');
 const coverOnly = document.getElementById('coverOnly');
 const overlay = document.getElementById('overlay');
+const prevPageBtn = document.getElementById('prevPage');
+const nextPageBtn = document.getElementById('nextPage');
+const pageInfoEl = document.getElementById('pageInfo');
+
+const PAGE_SIZE = 100;
+let currentOffset = 0;
 
 function coverHtml(book) {
   if (book.cover_url) {
@@ -490,19 +524,30 @@ async function loadBooks() {
   if (matchedOnly.checked) params.set('matched', 'true');
   if (summaryOnly.checked) params.set('has_summary', 'true');
   if (coverOnly.checked) params.set('has_cover', 'true');
-  params.set('limit', '200');
+  params.set('limit', String(PAGE_SIZE));
+  params.set('offset', String(currentOffset));
   const res = await fetch('/books?' + params.toString());
-  const books = await res.json();
-  countEl.textContent = books.length + ' book' + (books.length === 1 ? '' : 's');
+  const { total, books } = await res.json();
+
+  const rangeStart = total === 0 ? 0 : currentOffset + 1;
+  const rangeEnd = Math.min(currentOffset + PAGE_SIZE, total);
+  countEl.textContent = total === 0 ? '0 books' : `Showing ${rangeStart}-${rangeEnd} of ${total} books`;
+
   grid.innerHTML = books.length
     ? books.map(cardHtml).join('')
-    : '';
-  if (!books.length) {
-    grid.innerHTML = '<div class="empty">Nothing matches that yet.</div>';
-  }
+    : '<div class="empty">Nothing matches that yet.</div>';
   grid.querySelectorAll('.card').forEach(el => {
     el.addEventListener('click', () => openModal(el.dataset.id));
   });
+
+  prevPageBtn.disabled = currentOffset === 0;
+  nextPageBtn.disabled = rangeEnd >= total;
+  pageInfoEl.textContent = total === 0 ? '' : `Page ${Math.floor(currentOffset / PAGE_SIZE) + 1} of ${Math.max(Math.ceil(total / PAGE_SIZE), 1)}`;
+}
+
+function resetToFirstPage() {
+  currentOffset = 0;
+  loadBooks();
 }
 
 async function loadCategories() {
@@ -580,12 +625,20 @@ overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.cla
 let debounce;
 searchInput.addEventListener('input', () => {
   clearTimeout(debounce);
-  debounce = setTimeout(loadBooks, 300);
+  debounce = setTimeout(resetToFirstPage, 300);
 });
-categorySelect.addEventListener('change', loadBooks);
-matchedOnly.addEventListener('change', loadBooks);
-summaryOnly.addEventListener('change', loadBooks);
-coverOnly.addEventListener('change', loadBooks);
+categorySelect.addEventListener('change', resetToFirstPage);
+matchedOnly.addEventListener('change', resetToFirstPage);
+summaryOnly.addEventListener('change', resetToFirstPage);
+coverOnly.addEventListener('change', resetToFirstPage);
+prevPageBtn.addEventListener('click', () => {
+  currentOffset = Math.max(currentOffset - PAGE_SIZE, 0);
+  loadBooks();
+});
+nextPageBtn.addEventListener('click', () => {
+  currentOffset += PAGE_SIZE;
+  loadBooks();
+});
 
 loadCategories();
 loadBooks();
