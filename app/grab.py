@@ -2,15 +2,16 @@
 
 A webhook call reporting failure for one release is NOT the same as the book
 being unavailable: it just means that particular candidate release died.
-_grab_next walks to the next untried Release for the same Book instead of
-giving up, same behavior ABR-arr already has for audiobooks.
+_next_candidate walks to the next untried Release for the same Book instead
+of giving up, same behavior ABR-arr already has for audiobooks.
 """
 
 import httpx
 from sqlalchemy.orm import Session
 
 from app.models import Release, ReleaseStatus
-from app.prowlarr_client import grab as prowlarr_grab
+from app.prowlarr_client import fetch_nzb
+from app.sabnzbd_client import add_nzb
 
 
 class NoReleaseAvailable(Exception):
@@ -26,6 +27,24 @@ def _next_candidate(session: Session, book_id: int) -> "Release | None":
     )
 
 
+def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
+    """Fetches the release's NZB and pushes it to SABnzbd. On failure, marks
+    the release failed (not blacklisted - a one-off fetch/push error isn't
+    the same as the release itself being bad) so a future retry still sees
+    it as something that was tried and didn't work.
+    """
+    release.status = ReleaseStatus.grabbing
+    session.commit()
+    try:
+        nzb_bytes = fetch_nzb(release.download_url, client)
+        add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client)
+    except (httpx.HTTPError, RuntimeError) as e:
+        release.status = ReleaseStatus.failed
+        release.fail_reason = str(e)
+        session.commit()
+        raise
+
+
 def grab_book(session: Session, book_id: int, client: httpx.Client) -> Release:
     """Grabs the first untried release for a book. Raises NoReleaseAvailable
     if every release for this book has already failed or been blacklisted.
@@ -34,17 +53,7 @@ def grab_book(session: Session, book_id: int, client: httpx.Client) -> Release:
     if not release:
         raise NoReleaseAvailable(f"No ungrabbed release left for book {book_id}")
 
-    release.status = ReleaseStatus.grabbing
-    session.commit()
-
-    try:
-        prowlarr_grab(release.download_url, client)
-    except httpx.HTTPError as e:
-        release.status = ReleaseStatus.failed
-        release.fail_reason = f"Prowlarr grab request failed: {e}"
-        session.commit()
-        raise
-
+    _do_grab(session, release, client)
     return release
 
 
@@ -70,15 +79,10 @@ def handle_webhook(session: Session, title: str, status: str, reason: "str | Non
     if not retry_release:
         return {"status": "ok", "release_id": release.id, "retry": "none_left"}
 
-    retry_release.status = ReleaseStatus.grabbing
-    session.commit()
     try:
         with httpx.Client() as client:
-            prowlarr_grab(retry_release.download_url, client)
-    except httpx.HTTPError as e:
-        retry_release.status = ReleaseStatus.failed
-        retry_release.fail_reason = f"Prowlarr grab request failed: {e}"
-        session.commit()
+            _do_grab(session, retry_release, client)
+    except (httpx.HTTPError, RuntimeError):
         return {"status": "ok", "release_id": release.id, "retry": "also_failed", "retry_release_id": retry_release.id}
 
     return {"status": "ok", "release_id": release.id, "retry": "grabbing", "retry_release_id": retry_release.id}
