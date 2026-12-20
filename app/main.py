@@ -105,7 +105,14 @@ def debug_release(release_id: int) -> dict:
 
 
 @app.get("/books")
-def list_books(category: "str | None" = None, q: "str | None" = None, limit: int = 50):
+def list_books(
+    category: "str | None" = None,
+    q: "str | None" = None,
+    matched: bool = False,
+    has_summary: bool = False,
+    has_cover: bool = False,
+    limit: int = 50,
+):
     session = SessionLocal()
     try:
         query = session.query(Book)
@@ -113,6 +120,14 @@ def list_books(category: "str | None" = None, q: "str | None" = None, limit: int
             query = query.filter(Book.category == category)
         if q:
             query = query.filter(Book.title.ilike(f"%{q}%"))
+        if matched:
+            query = query.filter(
+                (Book.open_library_key.isnot(None)) | (Book.google_books_id.isnot(None))
+            )
+        if has_summary:
+            query = query.filter(Book.summary.isnot(None), Book.summary != "")
+        if has_cover:
+            query = query.filter(Book.cover_url.isnot(None), Book.cover_url != "")
         books = query.order_by(Book.id.desc()).limit(limit).all()
         return [
             {
@@ -278,6 +293,20 @@ INDEX_HTML = """<!DOCTYPE html>
     font-size: 14px;
   }
   .controls input { flex: 1; min-width: 200px; }
+  .controls label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--panel);
+    border: 1px solid #333744;
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 14px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .controls label input[type="checkbox"] { width: auto; padding: 0; }
   .count {
     padding: 0 32px;
     margin: 14px 0 0;
@@ -395,6 +424,9 @@ INDEX_HTML = """<!DOCTYPE html>
     <div class="controls">
       <input id="search" type="text" placeholder="Search titles...">
       <select id="category"><option value="">All categories</option></select>
+      <label><input id="matchedOnly" type="checkbox"> Matched only</label>
+      <label><input id="summaryOnly" type="checkbox"> Has summary</label>
+      <label><input id="coverOnly" type="checkbox"> Has cover</label>
     </div>
   </header>
   <div class="count" id="count"></div>
@@ -424,6 +456,9 @@ const grid = document.getElementById('grid');
 const countEl = document.getElementById('count');
 const searchInput = document.getElementById('search');
 const categorySelect = document.getElementById('category');
+const matchedOnly = document.getElementById('matchedOnly');
+const summaryOnly = document.getElementById('summaryOnly');
+const coverOnly = document.getElementById('coverOnly');
 const overlay = document.getElementById('overlay');
 
 function coverHtml(book) {
@@ -452,6 +487,9 @@ async function loadBooks() {
   const params = new URLSearchParams();
   if (searchInput.value.trim()) params.set('q', searchInput.value.trim());
   if (categorySelect.value) params.set('category', categorySelect.value);
+  if (matchedOnly.checked) params.set('matched', 'true');
+  if (summaryOnly.checked) params.set('has_summary', 'true');
+  if (coverOnly.checked) params.set('has_cover', 'true');
   params.set('limit', '200');
   const res = await fetch('/books?' + params.toString());
   const books = await res.json();
@@ -545,6 +583,9 @@ searchInput.addEventListener('input', () => {
   debounce = setTimeout(loadBooks, 300);
 });
 categorySelect.addEventListener('change', loadBooks);
+matchedOnly.addEventListener('change', loadBooks);
+summaryOnly.addEventListener('change', loadBooks);
+coverOnly.addEventListener('change', loadBooks);
 
 loadCategories();
 loadBooks();
