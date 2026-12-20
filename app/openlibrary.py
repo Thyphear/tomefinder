@@ -15,6 +15,7 @@ attempt comes back empty.
 """
 
 import difflib
+import re
 import time
 from dataclasses import dataclass
 
@@ -57,9 +58,34 @@ def _throttle() -> None:
     _last_call = time.monotonic()
 
 
+def _normalize(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
 def _score(query: str, title: str, author: "str | None") -> float:
-    candidate = f"{title} {author or ''}".lower()
-    return difflib.SequenceMatcher(None, query.lower(), candidate).ratio()
+    """Confidence that (title, author) is the book the query means.
+
+    Open Library's own field order ("title author") doesn't match ours
+    ("author title"), and a plain single-order comparison silently rejected
+    real, exact matches over word order alone (confirmed live 2026-12-19:
+    "dennis lehane shutter island" vs "Shutter Island"/"Dennis Lehane" scored
+    0.5 on a single order). Scored both orders and keep the higher one, and
+    short-circuit to a perfect score when the query is a literal match
+    (ignoring case/punctuation) in either order, so an exact hit is never
+    left to chance on string-similarity rounding.
+    """
+    title_author = f"{title} {author or ''}"
+    author_title = f"{author or ''} {title}"
+
+    norm_query = _normalize(query)
+    if norm_query in (_normalize(title_author), _normalize(author_title)):
+        return 1.0
+
+    query_lower = query.lower()
+    return max(
+        difflib.SequenceMatcher(None, query_lower, title_author.lower()).ratio(),
+        difflib.SequenceMatcher(None, query_lower, author_title.lower()).ratio(),
+    )
 
 
 def _search_docs(query: str, client: httpx.Client) -> list[dict]:
