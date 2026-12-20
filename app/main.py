@@ -1,11 +1,14 @@
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+import httpx
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from sqlalchemy import func
 
 from app import crawl
 from app.categories import CURATED_CATEGORIES
+from app.config import TOMEFINDER_API_KEY
 from app.db import Base, SessionLocal, engine, init_db
-from app.models import Book
+from app.grab import NoReleaseAvailable, grab_book, handle_webhook
+from app.models import Book, Release, ReleaseStatus
 
 app = FastAPI(title="Tomefinder")
 
@@ -90,6 +93,20 @@ def list_books(category: "str | None" = None, q: "str | None" = None, limit: int
         session.close()
 
 
+def _grab_status(session, book_id: int) -> str:
+    statuses = {
+        r.status
+        for r in session.query(Release.status).filter(Release.book_id == book_id).all()
+    }
+    if ReleaseStatus.downloaded in statuses:
+        return "downloaded"
+    if ReleaseStatus.grabbing in statuses:
+        return "grabbing"
+    if ReleaseStatus.new in statuses:
+        return "available"
+    return "unavailable"
+
+
 @app.get("/books/{book_id}")
 def get_book(book_id: int) -> dict:
     session = SessionLocal()
@@ -105,7 +122,44 @@ def get_book(book_id: int) -> dict:
             "summary": book.summary,
             "category": book.category,
             "confidence": book.confidence,
+            "grab_status": _grab_status(session, book.id),
         }
+    finally:
+        session.close()
+
+
+@app.post("/books/{book_id}/grab")
+def grab(book_id: int) -> dict:
+    session = SessionLocal()
+    try:
+        book = session.get(Book, book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail="Not found")
+        with httpx.Client() as client:
+            try:
+                release = grab_book(session, book_id, client)
+            except NoReleaseAvailable:
+                raise HTTPException(status_code=409, detail="No ungrabbed release left for this book")
+            except httpx.HTTPError as e:
+                raise HTTPException(status_code=502, detail=f"Prowlarr grab request failed: {e}")
+        return {"status": "grabbing", "release_id": release.id}
+    finally:
+        session.close()
+
+
+@app.post("/api/webhooks/sabnzbd")
+def sabnzbd_webhook(payload: dict, authorization: "str | None" = Header(None)) -> dict:
+    expected = f"Bearer {TOMEFINDER_API_KEY}"
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    title = payload.get("title", "")
+    status = payload.get("status", "")
+    reason = payload.get("reason")
+
+    session = SessionLocal()
+    try:
+        return handle_webhook(session, title, status, reason)
     finally:
         session.close()
 
@@ -263,6 +317,19 @@ INDEX_HTML = """<!DOCTYPE html>
   .modal h2 { margin: 0 0 4px; font-size: 20px; }
   .modal .author { font-size: 14px; color: var(--muted); margin-bottom: 10px; }
   .modal .summary { font-size: 14px; line-height: 1.6; color: #cfd1d9; margin-top: 12px; white-space: pre-wrap; }
+  .grab-area { margin-top: 14px; display: flex; align-items: center; gap: 10px; }
+  .grab-area button {
+    background: var(--accent);
+    color: #0d0e12;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .grab-area button:disabled { opacity: 0.5; cursor: default; }
+  .grab-area .status-text { font-size: 13px; color: var(--muted); }
   .empty { padding: 60px 32px; text-align: center; color: var(--muted); }
 </style>
 </head>
@@ -287,6 +354,10 @@ INDEX_HTML = """<!DOCTYPE html>
           <h2 id="modalTitle"></h2>
           <div class="author" id="modalAuthor"></div>
           <span class="badge" id="modalBadge"></span>
+          <div class="grab-area" id="grabArea">
+            <button id="grabBtn">Grab</button>
+            <span class="status-text" id="grabStatusText"></span>
+          </div>
         </div>
       </div>
       <div class="summary" id="modalSummary"></div>
@@ -352,10 +423,31 @@ async function loadCategories() {
   });
 }
 
+let currentBookId = null;
+const grabBtn = document.getElementById('grabBtn');
+const grabStatusText = document.getElementById('grabStatusText');
+
+function renderGrabState(grabStatus) {
+  grabBtn.disabled = false;
+  grabBtn.textContent = 'Grab';
+  grabStatusText.textContent = '';
+  if (grabStatus === 'downloaded') {
+    grabBtn.disabled = true;
+    grabStatusText.textContent = 'Downloaded';
+  } else if (grabStatus === 'grabbing') {
+    grabBtn.disabled = true;
+    grabStatusText.textContent = 'Grabbing...';
+  } else if (grabStatus === 'unavailable') {
+    grabBtn.disabled = true;
+    grabStatusText.textContent = 'No releases left to try';
+  }
+}
+
 async function openModal(id) {
   const res = await fetch('/books/' + id);
   if (!res.ok) return;
   const book = await res.json();
+  currentBookId = book.id;
   document.getElementById('modalCover').innerHTML = coverHtml(book);
   document.getElementById('modalCover').className = 'cover' + (book.cover_url ? '' : ' placeholder');
   document.getElementById('modalTitle').textContent = book.title || 'Untitled';
@@ -365,8 +457,29 @@ async function openModal(id) {
   badge.textContent = matched ? 'matched' : 'unverified match';
   badge.className = 'badge ' + (matched ? 'matched' : 'bare');
   document.getElementById('modalSummary').textContent = book.summary || 'No summary available yet.';
+  renderGrabState(book.grab_status);
   overlay.classList.add('open');
 }
+
+grabBtn.addEventListener('click', async () => {
+  if (!currentBookId) return;
+  grabBtn.disabled = true;
+  grabStatusText.textContent = 'Grabbing...';
+  try {
+    const res = await fetch('/books/' + currentBookId + '/grab', { method: 'POST' });
+    if (res.ok) {
+      grabStatusText.textContent = 'Grabbing...';
+    } else {
+      const err = await res.json().catch(() => ({}));
+      grabBtn.disabled = false;
+      grabBtn.textContent = 'Grab';
+      grabStatusText.textContent = err.detail || 'Grab failed';
+    }
+  } catch (e) {
+    grabBtn.disabled = false;
+    grabStatusText.textContent = 'Grab failed';
+  }
+});
 
 document.getElementById('closeModal').addEventListener('click', () => overlay.classList.remove('open'));
 overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.classList.remove('open'); });
