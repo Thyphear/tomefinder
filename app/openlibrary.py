@@ -4,6 +4,14 @@ query to a real book, pulling a cover URL and summary along with it.
 Rate-limited to one request per OPENLIBRARY_RATE_LIMIT_SECONDS (default 1s)
 per Open Library's own etiquette guidance for unauthenticated use - no API
 key exists to enforce this, so it is enforced client-side.
+
+Confirmed live 2026-12-19: Open Library's search reliably returns zero
+results for a long, noisy query even when it has the exact book under a
+shorter form of the same string (e.g. "Maurice Gee Salt 01 Salt" -> nothing,
+"Maurice Gee Salt" -> exact hit). build_search_query() in parsing.py already
+trims most of this noise structurally, but as a bounded safety net this
+client also retries with trailing words progressively dropped if the first
+attempt comes back empty.
 """
 
 import difflib
@@ -18,6 +26,12 @@ from app.config import (
     OPENLIBRARY_RATE_LIMIT_SECONDS,
     OPENLIBRARY_USER_AGENT,
 )
+
+# How many trailing-word-dropped retries to attempt when the first query
+# comes back empty. Kept small: each attempt is its own rate-limited call,
+# and build_search_query already handles the common noise patterns, so this
+# is a safety net for the rest, not the primary strategy.
+_MAX_FALLBACK_ATTEMPTS = 3
 
 
 @dataclass
@@ -43,15 +57,12 @@ def _throttle() -> None:
     _last_call = time.monotonic()
 
 
-def _score(query: str, title: str, author: str | None) -> float:
+def _score(query: str, title: str, author: "str | None") -> float:
     candidate = f"{title} {author or ''}".lower()
     return difflib.SequenceMatcher(None, query.lower(), candidate).ratio()
 
 
-def search(query: str, client: httpx.Client) -> "OpenLibraryMatch | None":
-    if not query:
-        return None
-
+def _search_docs(query: str, client: httpx.Client) -> list[dict]:
     _throttle()
     resp = client.get(
         f"{OPENLIBRARY_BASE}/search.json",
@@ -60,7 +71,23 @@ def search(query: str, client: httpx.Client) -> "OpenLibraryMatch | None":
         timeout=15.0,
     )
     resp.raise_for_status()
-    docs = resp.json().get("docs", [])
+    return resp.json().get("docs", [])
+
+
+def search(query: str, client: httpx.Client) -> "OpenLibraryMatch | None":
+    if not query:
+        return None
+
+    docs = _search_docs(query, client)
+
+    if not docs:
+        words = query.split()
+        for cutoff in range(len(words) - 1, max(len(words) - 1 - _MAX_FALLBACK_ATTEMPTS, 1), -1):
+            trial = " ".join(words[:cutoff])
+            docs = _search_docs(trial, client)
+            if docs:
+                break
+
     if not docs:
         return None
 
