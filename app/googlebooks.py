@@ -35,6 +35,17 @@ class GoogleBooksMatch:
     summary: "str | None"
     categories: list[str]
     confidence: float
+    published_year: "int | None"
+
+
+def _parse_year(published_date: "str | None") -> "int | None":
+    """publishedDate comes as "YYYY", "YYYY-MM" or "YYYY-MM-DD"."""
+    if not published_date:
+        return None
+    try:
+        return int(published_date[:4])
+    except ValueError:
+        return None
 
 
 _last_call = 0.0
@@ -106,4 +117,5 @@ def search(query: str, client: httpx.Client) -> "GoogleBooksMatch | None":
         summary=info.get("description"),
         categories=info.get("categories") or [],
         confidence=best_score,
+        published_year=_parse_year(info.get("publishedDate")),
     )
