@@ -10,7 +10,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.models import Release, ReleaseStatus
-from app.prowlarr_client import fetch_nzb
+from app.prowlarr_client import fetch_nzb, refresh_download_url
 from app.sabnzbd_client import add_nzb
 
 
@@ -32,11 +32,16 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
     the release failed (not blacklisted - a one-off fetch/push error isn't
     the same as the release itself being bad) so a future retry still sees
     it as something that was tried and didn't work.
+
+    Always re-searches for a fresh download URL first rather than trusting
+    the one stored at ingest time - confirmed live 2026-12-20 that it goes
+    stale within roughly an hour (see refresh_download_url's docstring).
     """
     release.status = ReleaseStatus.grabbing
     session.commit()
     try:
-        nzb_bytes = fetch_nzb(release.download_url, client)
+        fresh_url = refresh_download_url(release.guid, release.indexer_id, release.raw_title, client)
+        nzb_bytes = fetch_nzb(fresh_url, client)
         add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client)
     except (httpx.HTTPError, RuntimeError) as e:
         release.status = ReleaseStatus.failed
