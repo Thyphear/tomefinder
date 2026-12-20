@@ -4,6 +4,13 @@ PROWLARR_URL = os.environ.get("PROWLARR_URL", "http://10.0.1.155:9696")
 PROWLARR_API_KEY = os.environ["PROWLARR_API_KEY"]
 EBOOK_CATEGORY = 7020
 
+# Grabbing a release means fetching its NZB from Prowlarr's proxy and pushing
+# it to SABnzbd ourselves (confirmed live 2026-12-20: Prowlarr's own download
+# client config is not in this path for a standalone consumer like this app).
+SABNZBD_URL = os.environ.get("SABNZBD_URL", "http://10.0.1.155:30055")
+SABNZBD_API_KEY = os.environ["SABNZBD_API_KEY"]
+SABNZBD_CATEGORY = os.environ.get("SABNZBD_CATEGORY", "ebooks")
+
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 OPENLIBRARY_BASE = "https://openlibrary.org"
