@@ -7,7 +7,7 @@ from app import crawl
 from app.categories import CURATED_CATEGORIES
 from app.config import TOMEFINDER_API_KEY
 from app.db import Base, SessionLocal, engine, init_db
-from app.grab import NoReleaseAvailable, grab_book, handle_webhook
+from app.grab import NoReleaseAvailable, canonical_name_for_release, grab_book, handle_webhook
 from app.models import Book, Release, ReleaseStatus
 
 app = FastAPI(title="Tomefinder")
@@ -38,6 +38,20 @@ def reset_db() -> dict:
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     return {"status": "reset"}
+
+
+@app.post("/admin/migrate")
+def migrate() -> dict:
+    """One-off, additive schema changes for columns added after the real
+    catalog crawl - reset-db is destructive and off the table once there's
+    real data worth keeping, so new columns go through here instead. Safe to
+    call repeatedly (IF NOT EXISTS).
+    """
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE books ADD COLUMN IF NOT EXISTS published_year INTEGER"))
+    return {"status": "migrated"}
 
 
 @app.post("/admin/crawl/ingest")
@@ -169,11 +183,14 @@ def grab(book_id: int) -> dict:
         session.close()
 
 
+def _check_api_key(authorization: "str | None") -> None:
+    if authorization != f"Bearer {TOMEFINDER_API_KEY}":
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
 @app.post("/api/webhooks/sabnzbd")
 def sabnzbd_webhook(payload: dict, authorization: "str | None" = Header(None)) -> dict:
-    expected = f"Bearer {TOMEFINDER_API_KEY}"
-    if authorization != expected:
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    _check_api_key(authorization)
 
     title = payload.get("title", "")
     status = payload.get("status", "")
@@ -182,6 +199,22 @@ def sabnzbd_webhook(payload: dict, authorization: "str | None" = Header(None)) -
     session = SessionLocal()
     try:
         return handle_webhook(session, title, status, reason)
+    finally:
+        session.close()
+
+
+@app.get("/api/releases/canonical-name")
+def canonical_name_lookup(title: str, authorization: "str | None" = Header(None)) -> dict:
+    """The mover script calls this before moving a completed download, to
+    rename it to "Author - Title Year" instead of leaving the scene-release
+    filename in place. found=False means no match or no usable metadata -
+    the script keeps its own fallback naming in that case.
+    """
+    _check_api_key(authorization)
+    session = SessionLocal()
+    try:
+        name = canonical_name_for_release(session, title)
+        return {"found": name is not None, "canonical_name": name}
     finally:
         session.close()
 
