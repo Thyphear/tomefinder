@@ -140,8 +140,8 @@ def grab(book_id: int) -> dict:
                 release = grab_book(session, book_id, client)
             except NoReleaseAvailable:
                 raise HTTPException(status_code=409, detail="No ungrabbed release left for this book")
-            except httpx.HTTPError as e:
-                raise HTTPException(status_code=502, detail=f"Prowlarr grab request failed: {e}")
+            except (httpx.HTTPError, RuntimeError) as e:
+                raise HTTPException(status_code=502, detail=f"Grab failed: {e}")
         return {"status": "grabbing", "release_id": release.id}
     finally:
         session.close()
