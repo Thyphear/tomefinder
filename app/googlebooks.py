@@ -7,10 +7,12 @@ in it at all, regardless of query quality - a structural gap, not something
 better parsing can fix. Google Books indexes much more of that long tail
 (it ingests retailer/publisher listings, not just library catalogs).
 
-Works keyless for moderate volume - no signup needed to start. An optional
-GOOGLE_BOOKS_API_KEY raises the rate limit if a full-catalog crawl ever hits
-it; conservatively throttled client-side either way since Google doesn't
-publish a hard keyless quota to design against.
+Requires GOOGLE_BOOKS_API_KEY to return anything at all: confirmed live
+2026-12-19 that Google's keyless tier has a hard zero-query daily quota
+(every call 429s with "Queries per day" limit 0), not "moderate volume" as
+first assumed before testing against the real endpoint. Without a key this
+client quietly returns no match for every query rather than erroring, so the
+app still runs - it just gets no benefit from this source until a key is set.
 """
 
 import time
@@ -56,8 +58,17 @@ def search(query: str, client: httpx.Client) -> "GoogleBooksMatch | None":
     if GOOGLE_BOOKS_API_KEY:
         params["key"] = GOOGLE_BOOKS_API_KEY
 
-    resp = client.get(GOOGLE_BOOKS_BASE, params=params, timeout=15.0)
-    resp.raise_for_status()
+    try:
+        resp = client.get(GOOGLE_BOOKS_BASE, params=params, timeout=15.0)
+        resp.raise_for_status()
+    except httpx.HTTPError:
+        # Confirmed live 2026-12-19: Google's keyless tier has a hard zero-
+        # query daily quota, not "moderate volume" as first assumed - every
+        # call 429s without GOOGLE_BOOKS_API_KEY set. Degrade to "no match
+        # from this source" rather than take down the whole match batch, the
+        # same way a real no-match result is handled.
+        return None
+
     items = resp.json().get("items") or []
     if not items:
         return None
