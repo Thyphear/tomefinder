@@ -47,3 +47,13 @@ def iter_ebook_releases(
         if max_pages is not None and page >= max_pages:
             return
         offset += PAGE_SIZE
+
+
+def grab(download_url: str, client: httpx.Client) -> None:
+    """Fetches a release's own downloadUrl, which is Prowlarr's own proxy
+    endpoint (apikey already embedded in it) - hitting it is what makes
+    Prowlarr pull the release and forward it to the mapped download client
+    under the category mapping configured on that client.
+    """
+    resp = client.get(download_url, timeout=60.0)
+    resp.raise_for_status()
