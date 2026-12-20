@@ -54,6 +54,11 @@ def grab(download_url: str, client: httpx.Client) -> None:
     endpoint (apikey already embedded in it) - hitting it is what makes
     Prowlarr pull the release and forward it to the mapped download client
     under the category mapping configured on that client.
+
+    Confirmed live 2026-12-19: this proxy endpoint 301s straight to the
+    actual indexer's getnzb URL rather than streaming the NZB itself, and
+    httpx doesn't follow redirects by default - follow_redirects=True is
+    required or the grab never actually reaches the indexer.
     """
-    resp = client.get(download_url, timeout=60.0)
+    resp = client.get(download_url, timeout=60.0, follow_redirects=True)
     resp.raise_for_status()
