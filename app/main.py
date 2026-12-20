@@ -68,6 +68,28 @@ def stats() -> dict:
         session.close()
 
 
+@app.get("/admin/releases/{release_id}")
+def debug_release(release_id: int) -> dict:
+    """Temporary debug aid for the raw_title / SABnzbd job name matching
+    issue found 2026-12-20 - repr() so whitespace/encoding differences show.
+    """
+    session = SessionLocal()
+    try:
+        release = session.get(Release, release_id)
+        if not release:
+            raise HTTPException(status_code=404, detail="Not found")
+        return {
+            "id": release.id,
+            "guid": release.guid,
+            "raw_title": repr(release.raw_title),
+            "status": release.status,
+            "fail_reason": release.fail_reason,
+            "book_id": release.book_id,
+        }
+    finally:
+        session.close()
+
+
 @app.get("/books")
 def list_books(category: "str | None" = None, q: "str | None" = None, limit: int = 50):
     session = SessionLocal()
