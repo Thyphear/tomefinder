@@ -78,6 +78,7 @@ def _book_from_openlibrary(result) -> Book:
         summary=result.summary,
         category=map_subjects_to_category(result.subjects),
         confidence=result.confidence,
+        published_year=result.published_year,
     )
 
 
@@ -90,6 +91,7 @@ def _book_from_googlebooks(result) -> Book:
         summary=result.summary,
         category=map_subjects_to_category(result.categories),
         confidence=result.confidence,
+        published_year=result.published_year,
     )
 
 
