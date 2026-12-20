@@ -12,10 +12,13 @@ shorter form of the same string (e.g. "Maurice Gee Salt 01 Salt" -> nothing,
 trims most of this noise structurally, but as a bounded safety net this
 client also retries with trailing words progressively dropped if the first
 attempt comes back empty.
+
+Also confirmed live 2026-12-19: Open Library's catalog comes from libraries,
+so self-published / indie genre fiction that never got a library record
+simply isn't in it, no matter how good the query is - that's what
+app/googlebooks.py exists to catch as a fallback.
 """
 
-import difflib
-import re
 import time
 from dataclasses import dataclass
 
@@ -27,6 +30,7 @@ from app.config import (
     OPENLIBRARY_RATE_LIMIT_SECONDS,
     OPENLIBRARY_USER_AGENT,
 )
+from app.matching import score_candidate
 
 # How many trailing-word-dropped retries to attempt when the first query
 # comes back empty. Kept small: each attempt is its own rate-limited call,
@@ -39,9 +43,9 @@ _MAX_FALLBACK_ATTEMPTS = 3
 class OpenLibraryMatch:
     key: str
     title: str
-    author: str | None
-    cover_url: str | None
-    summary: str | None
+    author: "str | None"
+    cover_url: "str | None"
+    summary: "str | None"
     subjects: list[str]
     confidence: float
 
@@ -56,36 +60,6 @@ def _throttle() -> None:
     if wait > 0:
         time.sleep(wait)
     _last_call = time.monotonic()
-
-
-def _normalize(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
-
-
-def _score(query: str, title: str, author: "str | None") -> float:
-    """Confidence that (title, author) is the book the query means.
-
-    Open Library's own field order ("title author") doesn't match ours
-    ("author title"), and a plain single-order comparison silently rejected
-    real, exact matches over word order alone (confirmed live 2026-12-19:
-    "dennis lehane shutter island" vs "Shutter Island"/"Dennis Lehane" scored
-    0.5 on a single order). Scored both orders and keep the higher one, and
-    short-circuit to a perfect score when the query is a literal match
-    (ignoring case/punctuation) in either order, so an exact hit is never
-    left to chance on string-similarity rounding.
-    """
-    title_author = f"{title} {author or ''}"
-    author_title = f"{author or ''} {title}"
-
-    norm_query = _normalize(query)
-    if norm_query in (_normalize(title_author), _normalize(author_title)):
-        return 1.0
-
-    query_lower = query.lower()
-    return max(
-        difflib.SequenceMatcher(None, query_lower, title_author.lower()).ratio(),
-        difflib.SequenceMatcher(None, query_lower, author_title.lower()).ratio(),
-    )
 
 
 def _search_docs(query: str, client: httpx.Client) -> list[dict]:
@@ -125,7 +99,7 @@ def search(query: str, client: httpx.Client) -> "OpenLibraryMatch | None":
         title = doc.get("title", "")
         authors = doc.get("author_name") or []
         author = authors[0] if authors else None
-        score = _score(query, title, author)
+        score = score_candidate(query, title, author)
         if score > best_score:
             best_score = score
             best_doc = doc
