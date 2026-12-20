@@ -49,6 +49,43 @@ def iter_ebook_releases(
         offset += PAGE_SIZE
 
 
+class ReleaseExpired(RuntimeError):
+    """The release is no longer on the indexer (removed, or our record of
+    its guid is stale beyond what a title re-search can recover)."""
+
+
+def refresh_download_url(guid: str, indexer_id: int, raw_title: str, client: httpx.Client) -> str:
+    """A release's stored downloadUrl is a short-lived token tied to the
+    original search, not a stable link to the file - confirmed live
+    2026-12-20: the same URL 403s once more than roughly an hour has passed,
+    even on a release nobody has ever tried to fetch before, and this is NOT
+    single-use (a never-touched, hours-old release still 403s). Re-searching
+    by the stored raw_title, scoped to the release's own indexer, reliably
+    turns up the same guid with a fresh token - confirmed this returns the
+    identical guid moments after ingest. Sonarr/Radarr avoid this entirely by
+    always grabbing immediately after searching; Tomefinder's browse-then-
+    grab-later design means it has to re-search at grab time instead.
+    """
+    resp = client.get(
+        f"{PROWLARR_URL}/api/v1/search",
+        params={
+            "query": raw_title,
+            "categories": EBOOK_CATEGORY,
+            "type": "search",
+            "limit": 20,
+            "offset": 0,
+            "indexerIds": indexer_id,
+        },
+        headers={"X-Api-Key": PROWLARR_API_KEY},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    for item in resp.json():
+        if item.get("guid") == guid:
+            return item["downloadUrl"]
+    raise ReleaseExpired(f"Release {guid!r} no longer found on indexer {indexer_id}")
+
+
 def fetch_nzb(download_url: str, client: httpx.Client) -> bytes:
     """Fetches a release's own downloadUrl and returns the raw NZB bytes.
 
