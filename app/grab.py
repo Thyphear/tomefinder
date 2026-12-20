@@ -10,12 +10,29 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.models import Release, ReleaseStatus
+from app.naming import canonical_name
 from app.prowlarr_client import fetch_nzb, refresh_download_url
 from app.sabnzbd_client import add_nzb
 
 
 class NoReleaseAvailable(Exception):
     pass
+
+
+def _strip_nzb_extension(title: str) -> str:
+    """SAB_FILENAME (what the mover script sends) is the uploaded NZB's own
+    filename, .nzb extension included - confirmed live 2026-12-20 that
+    raw_title never has one, so every lookup against it needs this first.
+    """
+    return title[: -len(".nzb")] if title.lower().endswith(".nzb") else title
+
+
+def find_release_by_reported_title(session: Session, title: str) -> "Release | None":
+    return (
+        session.query(Release)
+        .filter(Release.raw_title == _strip_nzb_extension(title))
+        .one_or_none()
+    )
 
 
 def _next_candidate(session: Session, book_id: int) -> "Release | None":
@@ -62,19 +79,27 @@ def grab_book(session: Session, book_id: int, client: httpx.Client) -> Release:
     return release
 
 
+def canonical_name_for_release(session: Session, title: str) -> "str | None":
+    """Looks up the Release the mover script's reported title refers to and
+    returns the clean "Author - Title Year" name its Book should be filed
+    under, or None if there's no match or the matched Book has no useful
+    metadata to build one from (a bare, unmatched release).
+    """
+    release = find_release_by_reported_title(session, title)
+    if not release or not release.book:
+        return None
+    book = release.book
+    if not book.author and not book.published_year:
+        return None
+    return canonical_name(book.author, book.title, book.published_year)
+
+
 def handle_webhook(session: Session, title: str, status: str, reason: "str | None") -> dict:
     """Matches the SABnzbd script's reported title back to a Release (same
     raw_title convention ABR-arr already uses: the NZB filename SABnzbd
     reports is, in practice, the release title Prowlarr gave us).
-
-    Confirmed live 2026-12-20: SAB_FILENAME (what the script sends) is the
-    uploaded NZB's own filename, .nzb extension included, while raw_title
-    never has one - strip it or every webhook call silently "matches
-    nothing" despite reporting a 200.
     """
-    if title.lower().endswith(".nzb"):
-        title = title[: -len(".nzb")]
-    release = session.query(Release).filter(Release.raw_title == title).one_or_none()
+    release = find_release_by_reported_title(session, title)
     if not release:
         return {"status": "ignored", "reason": "no matching release found", "title": title}
 
