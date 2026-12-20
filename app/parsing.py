@@ -24,7 +24,8 @@ _FORMAT_TAGS = {
 _MAGAZINE_MARKERS = ("magazine", "newspaper")
 
 # A trailing scene-group suffix like "-BitBook" or "-Zoomer": short, no spaces,
-# following real words.
+# following real words. Must run before bare hyphens are turned into spaces
+# below, or this pattern would never match.
 _GROUP_SUFFIX_RE = re.compile(r"-[A-Za-z0-9]{2,15}$")
 
 
@@ -45,6 +46,12 @@ def clean_release_title(raw_title: str) -> str:
     text = raw_title.replace(".", " ").replace("_", " ").replace(";", " ")
     text = re.sub(r"[\[\](){}]", " ", text)
     text = _GROUP_SUFFIX_RE.sub("", text)
+    # Many real release names glue author and title together with a bare hyphen
+    # and no surrounding spaces (e.g. "Joanna Kavenna-Zed"). Open Library's
+    # search treats that as one unmatchable token, so split on every remaining
+    # hyphen - confirmed live 2026-12-19: this alone turned several zero-result
+    # queries into exact matches.
+    text = text.replace("-", " ")
 
     words = text.split()
     kept = [w for w in words if w.lower().strip(",.") not in _FORMAT_TAGS]
