@@ -64,13 +64,20 @@ def _throttle() -> None:
 
 def _search_docs(query: str, client: httpx.Client) -> list[dict]:
     _throttle()
-    resp = client.get(
-        f"{OPENLIBRARY_BASE}/search.json",
-        params={"q": query, "limit": 5, "fields": "key,title,author_name,cover_i,subject"},
-        headers={"User-Agent": OPENLIBRARY_USER_AGENT},
-        timeout=15.0,
-    )
-    resp.raise_for_status()
+    try:
+        resp = client.get(
+            f"{OPENLIBRARY_BASE}/search.json",
+            params={"q": query, "limit": 5, "fields": "key,title,author_name,cover_i,subject"},
+            headers={"User-Agent": OPENLIBRARY_USER_AGENT},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+    except httpx.HTTPError:
+        # A transient failure here (timeout, rate limit, 5xx) must not take
+        # down the whole match batch - degrade to "no results" the same as
+        # a genuine no-match, same hardening applied to googlebooks.py after
+        # a real 429 there did exactly that (confirmed live 2026-12-19).
+        return []
     return resp.json().get("docs", [])
 
 
