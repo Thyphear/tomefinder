@@ -32,6 +32,7 @@ class Book(Base):
 
     id = Column(Integer, primary_key=True)
     open_library_key = Column(String, unique=True, nullable=True, index=True)
+    google_books_id = Column(String, unique=True, nullable=True, index=True)
     dedupe_key = Column(String, unique=True, nullable=True, index=True)
     title = Column(String, nullable=False)
     author = Column(String, nullable=True)
