@@ -1,7 +1,9 @@
-from fastapi import BackgroundTasks, FastAPI
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from sqlalchemy import func
 
 from app import crawl
+from app.categories import CURATED_CATEGORIES
 from app.db import SessionLocal, init_db
 from app.models import Book
 
@@ -16,6 +18,11 @@ def on_startup() -> None:
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/categories")
+def categories() -> list[str]:
+    return CURATED_CATEGORIES
 
 
 @app.post("/admin/crawl/ingest")
@@ -69,3 +76,299 @@ def list_books(category: "str | None" = None, q: "str | None" = None, limit: int
         ]
     finally:
         session.close()
+
+
+@app.get("/books/{book_id}")
+def get_book(book_id: int) -> dict:
+    session = SessionLocal()
+    try:
+        book = session.get(Book, book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail="Not found")
+        return {
+            "id": book.id,
+            "title": book.title,
+            "author": book.author,
+            "cover_url": book.cover_url,
+            "summary": book.summary,
+            "category": book.category,
+            "confidence": book.confidence,
+        }
+    finally:
+        session.close()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return INDEX_HTML
+
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tomefinder</title>
+<style>
+  :root {
+    --bg: #15171c;
+    --panel: #1d2028;
+    --card: #23262f;
+    --text: #e8e8ec;
+    --muted: #9497a3;
+    --accent: #7c9eff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    padding: 24px 32px 16px;
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 5;
+    border-bottom: 1px solid #2a2d36;
+  }
+  header h1 {
+    margin: 0 0 4px;
+    font-size: 28px;
+    letter-spacing: 0.5px;
+  }
+  header p {
+    margin: 0 0 16px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .controls {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .controls input, .controls select {
+    background: var(--panel);
+    border: 1px solid #333744;
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 14px;
+  }
+  .controls input { flex: 1; min-width: 200px; }
+  .count {
+    padding: 0 32px;
+    margin: 14px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 20px;
+    padding: 20px 32px 48px;
+  }
+  .card {
+    cursor: pointer;
+    transition: transform 0.12s ease;
+  }
+  .card:hover { transform: translateY(-4px); }
+  .cover {
+    width: 100%;
+    aspect-ratio: 2 / 3;
+    border-radius: 8px;
+    background: var(--card);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+  }
+  .cover img { width: 100%; height: 100%; object-fit: cover; }
+  .cover.placeholder {
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
+    padding: 10px;
+    line-height: 1.4;
+  }
+  .card .title {
+    margin-top: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .card .author {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    margin-top: 4px;
+  }
+  .badge.matched { background: #1f3a2a; color: #6fd68f; }
+  .badge.bare { background: #3a2a1f; color: #d6a66f; }
+  .overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.6);
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+    padding: 20px;
+  }
+  .overlay.open { display: flex; }
+  .modal {
+    background: var(--panel);
+    border-radius: 12px;
+    max-width: 640px;
+    width: 100%;
+    max-height: 85vh;
+    overflow-y: auto;
+    padding: 28px;
+    position: relative;
+  }
+  .modal .close {
+    position: absolute;
+    top: 16px;
+    right: 20px;
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 20px;
+  }
+  .modal-body { display: flex; gap: 20px; }
+  .modal .cover { width: 140px; flex-shrink: 0; }
+  .modal h2 { margin: 0 0 4px; font-size: 20px; }
+  .modal .author { font-size: 14px; color: var(--muted); margin-bottom: 10px; }
+  .modal .summary { font-size: 14px; line-height: 1.6; color: #cfd1d9; margin-top: 12px; white-space: pre-wrap; }
+  .empty { padding: 60px 32px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Tomefinder</h1>
+    <p>What's actually available to grab right now, straight from the indexers.</p>
+    <div class="controls">
+      <input id="search" type="text" placeholder="Search titles...">
+      <select id="category"><option value="">All categories</option></select>
+    </div>
+  </header>
+  <div class="count" id="count"></div>
+  <div class="grid" id="grid"></div>
+
+  <div class="overlay" id="overlay">
+    <div class="modal">
+      <span class="close" id="closeModal">&times;</span>
+      <div class="modal-body">
+        <div class="cover" id="modalCover"></div>
+        <div>
+          <h2 id="modalTitle"></h2>
+          <div class="author" id="modalAuthor"></div>
+          <span class="badge" id="modalBadge"></span>
+        </div>
+      </div>
+      <div class="summary" id="modalSummary"></div>
+    </div>
+  </div>
+
+<script>
+const grid = document.getElementById('grid');
+const countEl = document.getElementById('count');
+const searchInput = document.getElementById('search');
+const categorySelect = document.getElementById('category');
+const overlay = document.getElementById('overlay');
+
+function coverHtml(book) {
+  if (book.cover_url) {
+    return `<img src="${book.cover_url}" alt="">`;
+  }
+  const label = (book.title || '?').slice(0, 40);
+  return `<div class="placeholder">${label}</div>`;
+}
+
+function cardHtml(book) {
+  const matched = book.confidence && book.confidence > 0;
+  const badge = matched
+    ? `<span class="badge matched">matched</span>`
+    : `<span class="badge bare">unverified</span>`;
+  return `
+    <div class="card" data-id="${book.id}">
+      <div class="cover${book.cover_url ? '' : ' placeholder'}">${coverHtml(book)}</div>
+      <div class="title">${book.title || 'Untitled'}</div>
+      <div class="author">${book.author || ''}</div>
+      ${badge}
+    </div>`;
+}
+
+async function loadBooks() {
+  const params = new URLSearchParams();
+  if (searchInput.value.trim()) params.set('q', searchInput.value.trim());
+  if (categorySelect.value) params.set('category', categorySelect.value);
+  params.set('limit', '200');
+  const res = await fetch('/books?' + params.toString());
+  const books = await res.json();
+  countEl.textContent = books.length + ' book' + (books.length === 1 ? '' : 's');
+  grid.innerHTML = books.length
+    ? books.map(cardHtml).join('')
+    : '';
+  if (!books.length) {
+    grid.innerHTML = '<div class="empty">Nothing matches that yet.</div>';
+  }
+  grid.querySelectorAll('.card').forEach(el => {
+    el.addEventListener('click', () => openModal(el.dataset.id));
+  });
+}
+
+async function loadCategories() {
+  const res = await fetch('/categories');
+  const cats = await res.json();
+  cats.forEach(c => {
+    const opt = document.createElement('option');
+    opt.value = c;
+    opt.textContent = c;
+    categorySelect.appendChild(opt);
+  });
+}
+
+async function openModal(id) {
+  const res = await fetch('/books/' + id);
+  if (!res.ok) return;
+  const book = await res.json();
+  document.getElementById('modalCover').innerHTML = coverHtml(book);
+  document.getElementById('modalCover').className = 'cover' + (book.cover_url ? '' : ' placeholder');
+  document.getElementById('modalTitle').textContent = book.title || 'Untitled';
+  document.getElementById('modalAuthor').textContent = book.author || 'Author unknown';
+  const matched = book.confidence && book.confidence > 0;
+  const badge = document.getElementById('modalBadge');
+  badge.textContent = matched ? 'matched' : 'unverified match';
+  badge.className = 'badge ' + (matched ? 'matched' : 'bare');
+  document.getElementById('modalSummary').textContent = book.summary || 'No summary available yet.';
+  overlay.classList.add('open');
+}
+
+document.getElementById('closeModal').addEventListener('click', () => overlay.classList.remove('open'));
+overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.classList.remove('open'); });
+
+let debounce;
+searchInput.addEventListener('input', () => {
+  clearTimeout(debounce);
+  debounce = setTimeout(loadBooks, 300);
+});
+categorySelect.addEventListener('change', loadBooks);
+
+loadCategories();
+loadBooks();
+</script>
+</body>
+</html>
+"""
