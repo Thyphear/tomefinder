@@ -1,6 +1,7 @@
 """The two-phase crawl: ingest raw releases fast, match against Open Library
-slowly (rate-limited to the indexer's own etiquette, so this can take hours
-on a full catalog - see Tomefinder.md in the vault for why that is expected).
+and Google Books slowly (both rate-limited to their own etiquette, so this
+can take hours on a full catalog - see Tomefinder.md in the vault for why
+that is expected).
 """
 
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ import httpx
 from app.categories import map_subjects_to_category
 from app.config import MATCH_CONFIDENCE_THRESHOLD
 from app.db import SessionLocal
+from app.googlebooks import search as gb_search
 from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
 from app.parsing import build_search_query, clean_release_title, is_probably_periodical
@@ -67,18 +69,50 @@ def ingest_releases(max_pages: "int | None" = None) -> dict:
     return {"seen": seen, "added": added, "skipped_periodical": skipped_periodical}
 
 
-def match_unmatched_releases(limit: int = 200) -> dict:
-    """Phase 2: for releases with no Book yet, query Open Library and attach one.
+def _book_from_openlibrary(result) -> Book:
+    return Book(
+        open_library_key=result.key,
+        title=result.title,
+        author=result.author,
+        cover_url=result.cover_url,
+        summary=result.summary,
+        category=map_subjects_to_category(result.subjects),
+        confidence=result.confidence,
+    )
 
-    A confident match reuses or creates a Book keyed on the Open Library work.
-    Anything below MATCH_CONFIDENCE_THRESHOLD still gets a Book - shown bare,
-    per Daniel's 2026-12-19 call not to hide real finds just for a bad match.
+
+def _book_from_googlebooks(result) -> Book:
+    return Book(
+        google_books_id=result.volume_id,
+        title=result.title,
+        author=result.author,
+        cover_url=result.cover_url,
+        summary=result.summary,
+        category=map_subjects_to_category(result.categories),
+        confidence=result.confidence,
+    )
+
+
+def match_unmatched_releases(limit: int = 200) -> dict:
+    """Phase 2: for releases with no Book yet, query Open Library (then Google
+    Books as a fallback) and attach one.
+
+    A confident match reuses or creates a Book keyed on the source's own id.
+    Anything below MATCH_CONFIDENCE_THRESHOLD from both sources still gets a
+    Book - shown bare, per Daniel's 2026-12-19 call not to hide real finds
+    just for a bad match.
+
+    Tries Open Library first; Google Books only runs when Open Library comes
+    back empty or under threshold. Open Library's catalog comes from
+    libraries and simply never has self-published/indie genre fiction no
+    matter how good the query is - Google Books indexes much more of that
+    long tail (confirmed live 2026-12-19).
 
     Searches on build_search_query(raw_title) rather than the stored
-    cleaned_query: Open Library's search reliably fails on a long, noisy
-    string even when it has the exact book, so the search-specific query
+    cleaned_query: both sources' search reliably fails on a long, noisy
+    string even when they have the exact book, so the search-specific query
     strips series/volume noise that clean_release_title deliberately keeps
-    for display and dedup (confirmed live 2026-12-19).
+    for display and dedup.
     """
     matched = 0
     bare = 0
@@ -90,26 +124,37 @@ def match_unmatched_releases(limit: int = 200) -> dict:
         with httpx.Client() as client:
             for release in releases:
                 search_query = build_search_query(release.raw_title)
+
                 result = ol_search(search_query, client)
+                source = "openlibrary"
+
+                if not result or result.confidence < MATCH_CONFIDENCE_THRESHOLD:
+                    gb_result = gb_search(search_query, client)
+                    if gb_result and (not result or gb_result.confidence > result.confidence):
+                        result = gb_result
+                        source = "googlebooks"
 
                 if result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD:
-                    book = (
-                        session.query(Book)
-                        .filter_by(open_library_key=result.key)
-                        .one_or_none()
-                    )
-                    if not book:
-                        book = Book(
-                            open_library_key=result.key,
-                            title=result.title,
-                            author=result.author,
-                            cover_url=result.cover_url,
-                            summary=result.summary,
-                            category=map_subjects_to_category(result.subjects),
-                            confidence=result.confidence,
+                    if source == "openlibrary":
+                        book = (
+                            session.query(Book)
+                            .filter_by(open_library_key=result.key)
+                            .one_or_none()
                         )
-                        session.add(book)
-                        session.flush()
+                        if not book:
+                            book = _book_from_openlibrary(result)
+                            session.add(book)
+                            session.flush()
+                    else:
+                        book = (
+                            session.query(Book)
+                            .filter_by(google_books_id=result.volume_id)
+                            .one_or_none()
+                        )
+                        if not book:
+                            book = _book_from_googlebooks(result)
+                            session.add(book)
+                            session.flush()
                     matched += 1
                 else:
                     dedupe_key = release.cleaned_query.strip().lower()
