@@ -48,6 +48,7 @@ class OpenLibraryMatch:
     summary: "str | None"
     subjects: list[str]
     confidence: float
+    published_year: "int | None"
 
 
 _last_call = 0.0
@@ -67,7 +68,11 @@ def _search_docs(query: str, client: httpx.Client) -> list[dict]:
     try:
         resp = client.get(
             f"{OPENLIBRARY_BASE}/search.json",
-            params={"q": query, "limit": 5, "fields": "key,title,author_name,cover_i,subject"},
+            params={
+                "q": query,
+                "limit": 5,
+                "fields": "key,title,author_name,cover_i,subject,first_publish_year",
+            },
             headers={"User-Agent": OPENLIBRARY_USER_AGENT},
             timeout=15.0,
         )
@@ -129,6 +134,7 @@ def search(query: str, client: httpx.Client) -> "OpenLibraryMatch | None":
         summary=summary,
         subjects=best_doc.get("subject") or [],
         confidence=best_score,
+        published_year=best_doc.get("first_publish_year"),
     )
 
 
