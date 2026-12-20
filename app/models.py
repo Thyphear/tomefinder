@@ -40,6 +40,7 @@ class Book(Base):
     summary = Column(Text, nullable=True)
     category = Column(String, nullable=True)
     confidence = Column(Float, nullable=True)
+    published_year = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     releases = relationship("Release", back_populates="book")
