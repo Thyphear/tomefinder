@@ -12,7 +12,7 @@ from app.config import MATCH_CONFIDENCE_THRESHOLD
 from app.db import SessionLocal
 from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
-from app.parsing import clean_release_title, is_probably_periodical
+from app.parsing import build_search_query, clean_release_title, is_probably_periodical
 from app.prowlarr_client import iter_ebook_releases
 
 
@@ -73,6 +73,12 @@ def match_unmatched_releases(limit: int = 200) -> dict:
     A confident match reuses or creates a Book keyed on the Open Library work.
     Anything below MATCH_CONFIDENCE_THRESHOLD still gets a Book - shown bare,
     per Daniel's 2026-12-19 call not to hide real finds just for a bad match.
+
+    Searches on build_search_query(raw_title) rather than the stored
+    cleaned_query: Open Library's search reliably fails on a long, noisy
+    string even when it has the exact book, so the search-specific query
+    strips series/volume noise that clean_release_title deliberately keeps
+    for display and dedup (confirmed live 2026-12-19).
     """
     matched = 0
     bare = 0
@@ -83,7 +89,8 @@ def match_unmatched_releases(limit: int = 200) -> dict:
         )
         with httpx.Client() as client:
             for release in releases:
-                result = ol_search(release.cleaned_query, client)
+                search_query = build_search_query(release.raw_title)
+                result = ol_search(search_query, client)
 
                 if result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD:
                     book = (
