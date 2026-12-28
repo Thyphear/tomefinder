@@ -11,6 +11,7 @@ import re
 import httpx
 from sqlalchemy.orm import Session
 
+from app.matching import normalize
 from app.models import Release, ReleaseStatus
 from app.naming import canonical_name
 from app.prowlarr_client import ReleaseExpired, fetch_nzb, refresh_download_url
@@ -67,14 +68,22 @@ def _strip_nzb_extension(title: str) -> str:
     return title[: -len(".nzb")] if title.lower().endswith(".nzb") else title
 
 
-def find_release_by_reported_title(session: Session, title: str) -> "Release | None":
-    return (
+def find_release_by_reported_title(session: Session, title: str, media: str = "ebook") -> "Release | None":
+    name = _strip_nzb_extension(title)
+    exact = (
         session.query(Release)
-        .filter(Release.raw_title == _strip_nzb_extension(title))
+        .filter(Release.raw_title == name, Release.media == media)
         # Two indexers can carry the same title; the one downloading wins.
         .order_by((Release.status == ReleaseStatus.grabbing).desc(), Release.id.desc())
         .first()
     )
+    if exact:
+        return exact
+    # SABnzbd can rewrite punctuation and spaces in a job name.
+    downloading = session.query(Release).filter(
+        Release.status == ReleaseStatus.grabbing, Release.media == media
+    )
+    return next((r for r in downloading if normalize(r.raw_title) == normalize(name)), None)
 
 
 def _next_candidate(session: Session, book_id: int) -> "Release | None":
@@ -101,9 +110,11 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
     release.status = ReleaseStatus.grabbing
     session.commit()
     try:
-        fresh_url = refresh_download_url(release.guid, release.indexer_id, release.raw_title, client)
+        fresh_url = refresh_download_url(
+            release.guid, release.indexer_id, release.raw_title, client, release.media
+        )
         nzb_bytes = fetch_nzb(fresh_url, client)
-        add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client)
+        add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client, release.media)
     except (httpx.HTTPError, RuntimeError) as e:
         release.status = ReleaseStatus.failed if isinstance(e, ReleaseExpired) else ReleaseStatus.new
         release.fail_reason = redact(str(e))
@@ -138,12 +149,14 @@ def canonical_name_for_release(session: Session, title: str) -> "str | None":
     return canonical_name(book.author, book.title, book.published_year)
 
 
-def handle_webhook(session: Session, title: str, status: str, reason: "str | None") -> dict:
+def handle_webhook(
+    session: Session, title: str, status: str, reason: "str | None", media: str = "ebook"
+) -> dict:
     """Matches the SABnzbd script's reported title back to a Release (same
     raw_title convention ABR-arr already uses: the NZB filename SABnzbd
     reports is, in practice, the release title Prowlarr gave us).
     """
-    release = find_release_by_reported_title(session, title)
+    release = find_release_by_reported_title(session, title, media)
     if not release:
         return {"status": "ignored", "reason": "no matching release found", "title": title}
 

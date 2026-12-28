@@ -11,13 +11,14 @@ them directly to SABnzbd's own addfile API with the category we want.
 
 import httpx
 
-from app.config import SABNZBD_API_KEY, SABNZBD_CATEGORY, SABNZBD_URL
+from app.config import SABNZBD_API_KEY, SABNZBD_AUDIO_CATEGORY, SABNZBD_CATEGORY, SABNZBD_URL
 
 
-def add_nzb(nzb_bytes: bytes, filename: str, client: httpx.Client) -> None:
+def add_nzb(nzb_bytes: bytes, filename: str, client: httpx.Client, media: str = "ebook") -> None:
+    category = SABNZBD_AUDIO_CATEGORY if media == "audiobook" else SABNZBD_CATEGORY
     resp = client.post(
         f"{SABNZBD_URL}/api",
-        params={"mode": "addfile", "cat": SABNZBD_CATEGORY, "apikey": SABNZBD_API_KEY, "output": "json"},
+        params={"mode": "addfile", "cat": category, "apikey": SABNZBD_API_KEY, "output": "json"},
         files={"name": (filename, nzb_bytes, "application/x-nzb")},
         timeout=30.0,
     )

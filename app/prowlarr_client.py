@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from app.config import EBOOK_CATEGORY, PROWLARR_API_KEY, PROWLARR_URL
+from app.config import MEDIA_CATEGORIES, PROWLARR_API_KEY, PROWLARR_URL
 
 PAGE_SIZE = 100
 
@@ -20,8 +20,8 @@ PAGE_SIZE = 100
 USER_AGENT = "Tomefinder/1.0"
 
 
-def iter_ebook_releases(
-    client: httpx.Client, max_pages: "int | None" = None
+def iter_releases(
+    client: httpx.Client, max_pages: "int | None" = None, media: str = "ebook"
 ) -> Iterator[dict[str, Any]]:
     offset = 0
     page = 0
@@ -30,7 +30,7 @@ def iter_ebook_releases(
             f"{PROWLARR_URL}/api/v1/search",
             params={
                 "query": "",
-                "categories": EBOOK_CATEGORY,
+                "categories": MEDIA_CATEGORIES[media],
                 "type": "search",
                 "limit": PAGE_SIZE,
                 "offset": offset,
@@ -54,12 +54,12 @@ def iter_ebook_releases(
 
 
 def search_releases(
-    query: str, client: httpx.Client, indexer_id: "int | None" = None
+    query: str, client: httpx.Client, indexer_id: "int | None" = None, media: str = "ebook"
 ) -> list[dict[str, Any]]:
-    """A live ebook search, across every indexer unless one is named."""
+    """A live search, across every indexer unless one is named."""
     params: dict[str, Any] = {
         "query": query,
-        "categories": EBOOK_CATEGORY,
+        "categories": MEDIA_CATEGORIES[media],
         "type": "search",
         "limit": PAGE_SIZE,
         "offset": 0,
@@ -81,7 +81,9 @@ class ReleaseExpired(RuntimeError):
     its guid is stale beyond what a title re-search can recover)."""
 
 
-def refresh_download_url(guid: str, indexer_id: int, raw_title: str, client: httpx.Client) -> str:
+def refresh_download_url(
+    guid: str, indexer_id: int, raw_title: str, client: httpx.Client, media: str = "ebook"
+) -> str:
     """A release's stored downloadUrl is a short-lived token tied to the
     original search, not a stable link to the file - confirmed live
     2026-12-20: the same URL 403s once more than roughly an hour has passed,
@@ -97,7 +99,7 @@ def refresh_download_url(guid: str, indexer_id: int, raw_title: str, client: htt
         f"{PROWLARR_URL}/api/v1/search",
         params={
             "query": raw_title,
-            "categories": EBOOK_CATEGORY,
+            "categories": MEDIA_CATEGORIES[media],
             "type": "search",
             "limit": 20,
             "offset": 0,

@@ -6,7 +6,7 @@ from sqlalchemy import func
 
 from app import crawl, releases, scheduler
 from app.categories import CURATED_CATEGORIES
-from app.config import TOMEFINDER_API_KEY
+from app.config import MEDIA_CATEGORIES, TOMEFINDER_API_KEY
 from app.db import SessionLocal, engine, init_db
 from app.grab import (
     NoReleaseAvailable,
@@ -57,8 +57,12 @@ def migrate() -> dict:
 
 
 @app.post("/admin/crawl/ingest")
-def trigger_ingest(background_tasks: BackgroundTasks, max_pages: "int | None" = None) -> dict:
-    background_tasks.add_task(crawl.ingest_releases, max_pages)
+def trigger_ingest(
+    background_tasks: BackgroundTasks, max_pages: "int | None" = None, media: str = "ebook"
+) -> dict:
+    if media not in MEDIA_CATEGORIES:
+        raise HTTPException(status_code=422, detail="media must be ebook or audiobook")
+    background_tasks.add_task(crawl.ingest_releases, max_pages, None, media)
     return {"status": "started", "phase": "ingest", "max_pages": max_pages}
 
 
@@ -93,17 +97,20 @@ def list_books(
     has_cover: bool = False,
     limit: int = 50,
     offset: int = 0,
+    media: str = "ebook",
 ):
     session = SessionLocal()
     try:
-        query = session.query(Book)
+        query = session.query(Book).filter(Book.media == media)
         if category:
             query = query.filter(Book.category == category)
         if q:
             query = query.filter(Book.title.ilike(f"%{q}%"))
         if matched:
             query = query.filter(
-                (Book.open_library_key.isnot(None)) | (Book.google_books_id.isnot(None))
+                (Book.open_library_key.isnot(None))
+                | (Book.google_books_id.isnot(None))
+                | (Book.dedupe_key.like("audio:asin:%"))
             )
         if has_summary:
             query = query.filter(Book.summary.isnot(None), Book.summary != "")
@@ -158,6 +165,7 @@ def get_book(book_id: int) -> dict:
             "summary": book.summary,
             "category": book.category,
             "confidence": book.confidence,
+            "media": book.media,
             "grab_status": _grab_status(session, book.id),
             "grabbing_release_id": session.query(func.max(Release.id))
             .filter(Release.book_id == book.id, Release.status == ReleaseStatus.grabbing)
@@ -265,7 +273,7 @@ def sabnzbd_webhook(payload: dict, authorization: "str | None" = Header(None)) -
 
     session = SessionLocal()
     try:
-        return handle_webhook(session, title, status, reason)
+        return handle_webhook(session, title, status, reason, payload.get("media") or "ebook")
     finally:
         session.close()
 
@@ -331,6 +339,13 @@ INDEX_HTML = """<!DOCTYPE html>
     color: var(--muted);
     font-size: 14px;
   }
+  .media-toggle { display: flex; gap: 8px; margin-bottom: 12px; }
+  .media-toggle button {
+    background: var(--panel); border: 1px solid #333744; color: var(--muted);
+    padding: 8px 16px; border-radius: 8px; font-size: 14px; cursor: pointer;
+  }
+  .media-toggle button.active { background: var(--accent); border-color: var(--accent); color: #0d0e12; font-weight: 600; }
+  .cover.square { aspect-ratio: 1; }
   .controls {
     display: flex;
     gap: 12px;
@@ -511,6 +526,10 @@ INDEX_HTML = """<!DOCTYPE html>
   <header>
     <h1>Tomefinder</h1>
     <p>What's actually available to grab right now, straight from the indexers.</p>
+    <div class="media-toggle" id="mediaToggle">
+      <button data-media="ebook">Ebooks</button>
+      <button data-media="audiobook">Audiobooks</button>
+    </div>
     <div class="controls">
       <input id="search" type="text" placeholder="Search titles...">
       <select id="category"><option value="">All categories</option></select>
@@ -570,6 +589,7 @@ const pageInfoEl = document.getElementById('pageInfo');
 
 const PAGE_SIZE = 100;
 let currentOffset = 0;
+let media = localStorage.getItem('media') === 'audiobook' ? 'audiobook' : 'ebook';
 
 function coverHtml(book) {
   if (book.cover_url) {
@@ -586,7 +606,7 @@ function cardHtml(book) {
     : `<span class="badge bare">unverified</span>`;
   return `
     <div class="card" data-id="${book.id}">
-      <div class="cover${book.cover_url ? '' : ' placeholder'}">${coverHtml(book)}</div>
+      <div class="cover${book.cover_url ? '' : ' placeholder'}${media === 'audiobook' ? ' square' : ''}">${coverHtml(book)}</div>
       <div class="title">${book.title || 'Untitled'}</div>
       <div class="author">${book.author || ''}</div>
       ${badge}
@@ -600,10 +620,13 @@ async function loadBooks() {
   if (matchedOnly.checked) params.set('matched', 'true');
   if (summaryOnly.checked) params.set('has_summary', 'true');
   if (coverOnly.checked) params.set('has_cover', 'true');
+  params.set('media', media);
   params.set('limit', String(PAGE_SIZE));
   params.set('offset', String(currentOffset));
+  const asked = media;
   const res = await fetch('/books?' + params.toString());
   const { total, books } = await res.json();
+  if (asked !== media) return;
 
   const rangeStart = total === 0 ? 0 : currentOffset + 1;
   const rangeEnd = Math.min(currentOffset + PAGE_SIZE, total);
@@ -663,7 +686,7 @@ async function openModal(id) {
   const book = await res.json();
   currentBookId = book.id;
   document.getElementById('modalCover').innerHTML = coverHtml(book);
-  document.getElementById('modalCover').className = 'cover' + (book.cover_url ? '' : ' placeholder');
+  document.getElementById('modalCover').className = 'cover' + (book.cover_url ? '' : ' placeholder') + (book.media === 'audiobook' ? ' square' : '');
   document.getElementById('modalTitle').textContent = book.title || 'Untitled';
   document.getElementById('modalAuthor').textContent = book.author || 'Author unknown';
   const matched = book.confidence && book.confidence > 0;
@@ -827,6 +850,20 @@ nextPageBtn.addEventListener('click', () => {
   loadBooks();
 });
 
+const mediaToggle = document.getElementById('mediaToggle');
+function showMedia() {
+  mediaToggle.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.media === media));
+}
+mediaToggle.addEventListener('click', (e) => {
+  const button = e.target.closest('button[data-media]');
+  if (!button) return;
+  media = button.dataset.media;
+  localStorage.setItem('media', media);
+  showMedia();
+  resetToFirstPage();
+});
+
+showMedia();
 loadCategories();
 loadBooks();
 </script>

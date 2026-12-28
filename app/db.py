@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.config import DATABASE_URL
@@ -12,3 +12,8 @@ def init_db() -> None:
     from app import models  # noqa: F401  (registers models on Base before create_all)
 
     Base.metadata.create_all(bind=engine)
+    # create_all() does not add columns to tables that already exist.
+    for table in ("books", "releases"):
+        if "media" not in {c["name"] for c in inspect(engine).get_columns(table)}:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN media VARCHAR NOT NULL DEFAULT 'ebook'"))

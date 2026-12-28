@@ -3,6 +3,9 @@ import os
 PROWLARR_URL = os.environ.get("PROWLARR_URL", "http://10.0.1.155:9696")
 PROWLARR_API_KEY = os.environ["PROWLARR_API_KEY"]
 EBOOK_CATEGORY = 7020
+AUDIOBOOK_CATEGORY = 3030
+# What a book or release is, and which indexer category it comes from.
+MEDIA_CATEGORIES = {"ebook": EBOOK_CATEGORY, "audiobook": AUDIOBOOK_CATEGORY}
 
 # Grabbing a release means fetching its NZB from Prowlarr's proxy and pushing
 # it to SABnzbd ourselves (confirmed live 2026-12-20: Prowlarr's own download
@@ -10,6 +13,8 @@ EBOOK_CATEGORY = 7020
 SABNZBD_URL = os.environ.get("SABNZBD_URL", "http://10.0.1.155:30055")
 SABNZBD_API_KEY = os.environ["SABNZBD_API_KEY"]
 SABNZBD_CATEGORY = os.environ.get("SABNZBD_CATEGORY", "ebooks")
+# The category that runs the audiobook mover script.
+SABNZBD_AUDIO_CATEGORY = os.environ.get("SABNZBD_AUDIO_CATEGORY", "audio")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 
@@ -25,6 +30,8 @@ OPENLIBRARY_RATE_LIMIT_SECONDS = float(os.environ.get("OPENLIBRARY_RATE_LIMIT_SE
 # just contributes nothing until a free Google Cloud API key is set here.
 GOOGLE_BOOKS_API_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
 GOOGLE_BOOKS_RATE_LIMIT_SECONDS = float(os.environ.get("GOOGLE_BOOKS_RATE_LIMIT_SECONDS", "0.5"))
+
+AUDIBLE_RATE_LIMIT_SECONDS = float(os.environ.get("AUDIBLE_RATE_LIMIT_SECONDS", "0.3"))
 
 MATCH_CONFIDENCE_THRESHOLD = float(os.environ.get("MATCH_CONFIDENCE_THRESHOLD", "0.6"))
 

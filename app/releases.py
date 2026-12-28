@@ -22,7 +22,8 @@ class NeedsConfirm(Exception):
 
 
 def default_query(book: Book) -> str:
-    return f"{book.author or ''} {book.title or ''}".strip()
+    author = (book.author or "").split(",")[0]
+    return f"{author} {book.title or ''}".strip()
 
 
 def _format(title: str) -> "str | None":
@@ -45,7 +46,7 @@ def _row(guid, indexer_id, indexer, title, size, published, release: "Release | 
 
 
 def list_releases(session: Session, book: Book, query: str, client: httpx.Client) -> list:
-    items = [i for i in search_releases(query, client) if i.get("guid")]
+    items = [i for i in search_releases(query, client, media=book.media) if i.get("guid")]
     stored = {
         r.guid: r
         for r in session.query(Release).filter(Release.guid.in_([i["guid"] for i in items])).all()
@@ -72,10 +73,11 @@ def pick_release(
     if release is None:
         # Only the guid is taken from the browser; everything stored comes from
         # the indexer, so nobody can hand us a URL to fetch.
-        item = next((i for i in search_releases(title, client, indexer_id) if i.get("guid") == guid), None)
+        item = next((i for i in search_releases(title, client, indexer_id, book.media) if i.get("guid") == guid), None)
         if item is None:
             raise ReleaseExpired("That release is no longer on the indexer")
         release = Release(
+            media=book.media,
             guid=guid,
             indexer_id=item.get("indexerId", indexer_id),
             indexer_name=item.get("indexer", "unknown"),

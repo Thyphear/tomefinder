@@ -6,18 +6,21 @@ that is expected).
 
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 import httpx
 
+from app.audible import search as audible_search
+from app.audible import split_name
 from app.categories import map_subjects_to_category
-from app.config import MATCH_CONFIDENCE_THRESHOLD
+from app.config import AUDIBLE_RATE_LIMIT_SECONDS, MATCH_CONFIDENCE_THRESHOLD
 from app.db import SessionLocal
 from app.googlebooks import search as gb_search
 from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
 from app.parsing import build_search_query, clean_release_title, is_probably_periodical
-from app.prowlarr_client import iter_ebook_releases
+from app.prowlarr_client import iter_releases
 
 
 def _parse_publish_date(value: "str | None"):
@@ -36,7 +39,7 @@ _crawl_lock = threading.Lock()
 
 
 def ingest_releases(
-    max_pages: "int | None" = None, stop_after_known: "int | None" = None
+    max_pages: "int | None" = None, stop_after_known: "int | None" = None, media: str = "ebook"
 ) -> dict:
     """Phase 1: pull raw releases from Prowlarr, store new ones, skip periodicals.
 
@@ -44,10 +47,10 @@ def ingest_releases(
     releases in a row, i.e. once it has caught up with the last run.
     """
     with _crawl_lock:
-        return _ingest(max_pages, stop_after_known)
+        return _ingest(max_pages, stop_after_known, media)
 
 
-def _ingest(max_pages: "int | None", stop_after_known: "int | None") -> dict:
+def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str) -> dict:
     added = 0
     seen = 0
     skipped_periodical = 0
@@ -58,7 +61,7 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None") -> dict:
     session = SessionLocal()
     try:
         with httpx.Client() as client:
-            for item in iter_ebook_releases(client, max_pages=max_pages):
+            for item in iter_releases(client, max_pages=max_pages, media=media):
                 seen += 1
                 raw_title = item.get("title", "")
                 if is_probably_periodical(raw_title):
@@ -80,6 +83,7 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None") -> dict:
                 known_in_a_row = 0
 
                 release = Release(
+                    media=media,
                     guid=guid,
                     indexer_id=item.get("indexerId", 0),
                     indexer_name=item.get("indexer", "unknown"),
@@ -126,6 +130,34 @@ def _book_from_googlebooks(result) -> Book:
     )
 
 
+def _match_audiobook(session, release: Release, client: httpx.Client) -> bool:
+    """Attaches a Book from Audible, or a bare one. True if Audible matched."""
+    result = audible_search(release.raw_title, client)
+    time.sleep(AUDIBLE_RATE_LIMIT_SECONDS)
+    matched = bool(result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD)
+    # Audiobooks get their own keys, so they never merge with the ebook.
+    key = f"audio:asin:{result.asin}" if matched else f"audio:{release.cleaned_query.strip().lower()}"
+    book = session.query(Book).filter_by(dedupe_key=key).one_or_none()
+    if not book:
+        book = Book(media="audiobook", dedupe_key=key, title=release.cleaned_query or release.raw_title, confidence=0.0)
+        if not matched:
+            author, title = split_name(release.raw_title)
+            book.author = author
+            book.title = title or book.title
+        else:
+            book.title = result.title
+            book.author = result.author
+            book.cover_url = result.cover_url
+            book.summary = result.summary
+            book.category = map_subjects_to_category(result.subjects)
+            book.confidence = result.confidence
+            book.published_year = result.published_year
+        session.add(book)
+        session.flush()
+    release.book_id = book.id
+    return matched
+
+
 def match_unmatched_releases(limit: int = 200) -> dict:
     """Phase 2: for releases with no Book yet, query Open Library (then Google
     Books as a fallback) and attach one.
@@ -161,6 +193,14 @@ def _match(limit: int) -> dict:
         )
         with httpx.Client() as client:
             for release in releases:
+                if release.media == "audiobook":
+                    if _match_audiobook(session, release, client):
+                        matched += 1
+                    else:
+                        bare += 1
+                    session.commit()
+                    continue
+
                 search_query = build_search_query(release.raw_title)
 
                 result = ol_search(search_query, client)
@@ -200,6 +240,7 @@ def _match(limit: int) -> dict:
                     if not book:
                         book = Book(
                             dedupe_key=dedupe_key,
+                            media=release.media,
                             title=release.cleaned_query or release.raw_title,
                             author=None,
                             cover_url=None,

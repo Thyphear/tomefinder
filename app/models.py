@@ -31,6 +31,7 @@ class Book(Base):
     __tablename__ = "books"
 
     id = Column(Integer, primary_key=True)
+    media = Column(String, default="ebook", server_default="ebook", nullable=False)
     open_library_key = Column(String, unique=True, nullable=True, index=True)
     google_books_id = Column(String, unique=True, nullable=True, index=True)
     dedupe_key = Column(String, unique=True, nullable=True, index=True)
@@ -52,6 +53,7 @@ class Release(Base):
     __tablename__ = "releases"
 
     id = Column(Integer, primary_key=True)
+    media = Column(String, default="ebook", server_default="ebook", nullable=False)
     guid = Column(String, unique=True, nullable=False, index=True)
     indexer_id = Column(Integer, nullable=False)
     indexer_name = Column(String, nullable=False)
