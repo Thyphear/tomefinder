@@ -12,7 +12,7 @@ from app.crawl import _parse_publish_date
 from app.grab import _do_grab
 from app.models import Book, Release, ReleaseStatus
 from app.parsing import clean_release_title
-from app.prowlarr_client import ReleaseExpired, search_releases
+from app.prowlarr_client import ReleaseExpired, find_release, search_releases
 
 FORMATS = ("epub", "azw3", "mobi", "pdf", "azw", "cbz", "cbr", "djvu")
 
@@ -23,7 +23,8 @@ class NeedsConfirm(Exception):
 
 def default_query(book: Book) -> str:
     author = (book.author or "").split(",")[0]
-    return f"{author} {book.title or ''}".strip()
+    # Indexers drop apostrophes from names, so searching with one finds nothing.
+    return re.sub(r"['\u2019]", "", f"{author} {book.title or ''}").strip()
 
 
 def _format(title: str) -> "str | None":
@@ -73,7 +74,7 @@ def pick_release(
     if release is None:
         # Only the guid is taken from the browser; everything stored comes from
         # the indexer, so nobody can hand us a URL to fetch.
-        item = next((i for i in search_releases(title, client, indexer_id, book.media) if i.get("guid") == guid), None)
+        item = find_release(guid, indexer_id, title, client, book.media)
         if item is None:
             raise ReleaseExpired("That release is no longer on the indexer")
         release = Release(

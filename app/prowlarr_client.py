@@ -6,6 +6,7 @@ the underlying per-indexer Newznab offset), returning roughly 100 results per
 configured indexer per call regardless of the requested "limit".
 """
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -81,6 +82,40 @@ class ReleaseExpired(RuntimeError):
     its guid is stale beyond what a title re-search can recover)."""
 
 
+def search_variants(title: str) -> list[str]:
+    """The release name, then progressively cleaner forms of it. Indexers often
+    return nothing for their own full names ("...-53Life.mp3", confirmed
+    2026-12-28), so one exact-name search is not enough to find a release again.
+    """
+    variants = [title]
+    text = re.sub(r"(-[^-\s.]+)?\.(mp3|m4b|m4a|epub|azw3|mobi|pdf)$", "", title, flags=re.IGNORECASE)
+    variants.append(text)
+    text = re.sub(r"(?<=\S)-[^-\s]+$", "", text)  # poster tag without an extension
+    variants.append(text)
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text)
+    variants.append(text)
+    text = re.sub(r"[._]+", " ", text).replace("'", "")
+    variants.append(text)
+    # Everything from the year or audio format on is posting detail.
+    variants.append(re.sub(r"[ .(]+((19|20)\d\d|m4b|m4a|mp3)\b.*", "", text, flags=re.IGNORECASE))
+    parts = [part for part in re.split(r"\s+-\s+", text) if part.strip()]
+    if len(parts) > 2:
+        variants.append(f"{parts[0]} {parts[-1]}")
+    cleaned = (re.sub(r"\s+", " ", v).strip(" -") for v in variants)
+    return list(dict.fromkeys(v for v in cleaned if v))
+
+
+def find_release(
+    guid: str, indexer_id: int, title: str, client: httpx.Client, media: str = "ebook"
+) -> "dict[str, Any] | None":
+    """The release with exactly this guid, as its indexer lists it now."""
+    for query in search_variants(title):
+        for item in search_releases(query, client, indexer_id, media):
+            if item.get("guid") == guid:
+                return item
+    return None
+
+
 def refresh_download_url(
     guid: str, indexer_id: int, raw_title: str, client: httpx.Client, media: str = "ebook"
 ) -> str:
@@ -88,31 +123,13 @@ def refresh_download_url(
     original search, not a stable link to the file - confirmed live
     2026-12-20: the same URL 403s once more than roughly an hour has passed,
     even on a release nobody has ever tried to fetch before, and this is NOT
-    single-use (a never-touched, hours-old release still 403s). Re-searching
-    by the stored raw_title, scoped to the release's own indexer, reliably
-    turns up the same guid with a fresh token - confirmed this returns the
-    identical guid moments after ingest. Sonarr/Radarr avoid this entirely by
-    always grabbing immediately after searching; Tomefinder's browse-then-
-    grab-later design means it has to re-search at grab time instead.
+    single-use (a never-touched, hours-old release still 403s). So the release
+    is searched for again at grab time, which returns a fresh token.
     """
-    resp = client.get(
-        f"{PROWLARR_URL}/api/v1/search",
-        params={
-            "query": raw_title,
-            "categories": MEDIA_CATEGORIES[media],
-            "type": "search",
-            "limit": 20,
-            "offset": 0,
-            "indexerIds": indexer_id,
-        },
-        headers={"X-Api-Key": PROWLARR_API_KEY},
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-    for item in resp.json():
-        if item.get("guid") == guid:
-            return item["downloadUrl"]
-    raise ReleaseExpired(f"Release {guid!r} no longer found on indexer {indexer_id}")
+    item = find_release(guid, indexer_id, raw_title, client, media)
+    if item is None:
+        raise ReleaseExpired(f"Release {guid!r} no longer found on indexer {indexer_id}")
+    return item["downloadUrl"]
 
 
 def fetch_nzb(download_url: str, client: httpx.Client) -> bytes:

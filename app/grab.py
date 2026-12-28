@@ -29,6 +29,19 @@ LOCAL_FAILURES = ("Move to ", "complete_dir missing")
 retries: dict = {}
 
 
+def reset_not_found_releases(session: Session) -> int:
+    """Releases marked gone only because the old single exact-name search
+    could not find them.
+    """
+    count = (
+        session.query(Release)
+        .filter(Release.status == ReleaseStatus.failed, Release.fail_reason.like("%no longer found on indexer%"))
+        .update({Release.status: ReleaseStatus.new, Release.fail_reason: None}, synchronize_session=False)
+    )
+    session.commit()
+    return count
+
+
 def blacklist_dead_releases(session: Session) -> int:
     """Releases SABnzbd already reported as not downloadable, from before those
     were blacklisted.

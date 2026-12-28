@@ -16,6 +16,7 @@ from app.grab import (
     handle_webhook,
     redact,
     reset_forbidden_releases,
+    reset_not_found_releases,
     retries,
 )
 from app.models import Book, Release, ReleaseStatus
@@ -28,6 +29,7 @@ def on_startup() -> None:
     init_db()
     with SessionLocal() as session:
         reset_forbidden_releases(session)
+        reset_not_found_releases(session)
         blacklist_dead_releases(session)
     scheduler.start()
 
