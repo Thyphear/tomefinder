@@ -4,6 +4,8 @@ can take hours on a full catalog - see Tomefinder.md in the vault for why
 that is expected).
 """
 
+import logging
+import threading
 from datetime import datetime, timezone
 
 import httpx
@@ -27,11 +29,32 @@ def _parse_publish_date(value: "str | None"):
         return None
 
 
-def ingest_releases(max_pages: "int | None" = None) -> dict:
-    """Phase 1: pull raw releases from Prowlarr, store new ones, skip periodicals."""
+log = logging.getLogger("uvicorn.error")
+
+# One crawl phase at a time, whether the scheduler or an admin call started it.
+_crawl_lock = threading.Lock()
+
+
+def ingest_releases(
+    max_pages: "int | None" = None, stop_after_known: "int | None" = None
+) -> dict:
+    """Phase 1: pull raw releases from Prowlarr, store new ones, skip periodicals.
+
+    stop_after_known ends the crawl early after that many already-stored
+    releases in a row, i.e. once it has caught up with the last run.
+    """
+    with _crawl_lock:
+        return _ingest(max_pages, stop_after_known)
+
+
+def _ingest(max_pages: "int | None", stop_after_known: "int | None") -> dict:
     added = 0
     seen = 0
     skipped_periodical = 0
+    known_in_a_row = 0
+    # Pages shift while new releases arrive, so the same guid can come round
+    # twice, and autoflush is off: the query below would not see the first one.
+    this_run: set = set()
     session = SessionLocal()
     try:
         with httpx.Client() as client:
@@ -43,10 +66,18 @@ def ingest_releases(max_pages: "int | None" = None) -> dict:
                     continue
 
                 guid = item["guid"]
+                if guid in this_run:
+                    continue
+                this_run.add(guid)
+
                 existing = session.query(Release).filter_by(guid=guid).one_or_none()
                 if existing:
                     existing.last_seen = datetime.now(timezone.utc)
+                    known_in_a_row += 1
+                    if stop_after_known and known_in_a_row >= stop_after_known:
+                        break
                     continue
+                known_in_a_row = 0
 
                 release = Release(
                     guid=guid,
@@ -116,6 +147,11 @@ def match_unmatched_releases(limit: int = 200) -> dict:
     strips series/volume noise that clean_release_title deliberately keeps
     for display and dedup.
     """
+    with _crawl_lock:
+        return _match(limit)
+
+
+def _match(limit: int) -> dict:
     matched = 0
     bare = 0
     session = SessionLocal()

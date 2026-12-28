@@ -3,10 +3,10 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from sqlalchemy import func
 
-from app import crawl
+from app import crawl, scheduler
 from app.categories import CURATED_CATEGORIES
 from app.config import TOMEFINDER_API_KEY
-from app.db import Base, SessionLocal, engine, init_db
+from app.db import SessionLocal, engine, init_db
 from app.grab import NoReleaseAvailable, canonical_name_for_release, grab_book, handle_webhook
 from app.models import Book, Release, ReleaseStatus
 
@@ -16,6 +16,7 @@ app = FastAPI(title="Tomefinder")
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    scheduler.start()
 
 
 @app.get("/health")
@@ -28,23 +29,11 @@ def categories() -> list[str]:
     return CURATED_CATEGORIES
 
 
-@app.post("/admin/reset-db")
-def reset_db() -> dict:
-    """Drops and recreates all tables. Added 2026-12-19 for the google_books_id
-    column addition - create_all() doesn't alter existing tables, and this is
-    still test data, not the real catalog pull. Never call this once the real
-    crawl has real data worth keeping.
-    """
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
-    return {"status": "reset"}
-
-
 @app.post("/admin/migrate")
 def migrate() -> dict:
     """One-off, additive schema changes for columns added after the real
-    catalog crawl - reset-db is destructive and off the table once there's
-    real data worth keeping, so new columns go through here instead. Safe to
+    catalog crawl - create_all() does not alter existing tables, so new columns
+    go through here. Safe to
     call repeatedly (IF NOT EXISTS).
     """
     from sqlalchemy import text

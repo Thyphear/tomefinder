@@ -31,3 +31,11 @@ MATCH_CONFIDENCE_THRESHOLD = float(os.environ.get("MATCH_CONFIDENCE_THRESHOLD", 
 # Shared secret the SABnzbd post-processing script authenticates with when it
 # calls back into /api/webhooks/sabnzbd to report a grab's outcome.
 TOMEFINDER_API_KEY = os.environ["TOMEFINDER_API_KEY"]
+
+# Scheduled catalog refresh. Set REFRESH_INTERVAL_HOURS=0 to turn it off. The
+# page cap protects the indexers' daily API limits.
+REFRESH_INTERVAL_HOURS = float(os.environ.get("REFRESH_INTERVAL_HOURS", "24"))
+REFRESH_START_DELAY_SECONDS = float(os.environ.get("REFRESH_START_DELAY_SECONDS", "300"))
+REFRESH_MAX_PAGES = int(os.environ.get("REFRESH_MAX_PAGES", "30"))
+REFRESH_STOP_AFTER_KNOWN = int(os.environ.get("REFRESH_STOP_AFTER_KNOWN", "500"))
+REFRESH_MATCH_LIMIT = int(os.environ.get("REFRESH_MATCH_LIMIT", "5000"))
