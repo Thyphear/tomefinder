@@ -6,17 +6,37 @@ _next_candidate walks to the next untried Release for the same Book instead
 of giving up, same behavior ABR-arr already has for audiobooks.
 """
 
+import re
+
 import httpx
 from sqlalchemy.orm import Session
 
 from app.models import Release, ReleaseStatus
 from app.naming import canonical_name
-from app.prowlarr_client import fetch_nzb, refresh_download_url
+from app.prowlarr_client import ReleaseExpired, fetch_nzb, refresh_download_url
 from app.sabnzbd_client import add_nzb
 
 
 class NoReleaseAvailable(Exception):
     pass
+
+
+def redact(text: str) -> str:
+    """HTTP errors quote the full request URL, API keys included."""
+    return re.sub(r"(?i)\b(apikey|api_key|link|r)=[^&\s'\"]+", r"\1=REDACTED", text)
+
+
+def reset_forbidden_releases(session: Session) -> int:
+    """Releases that failed only because the indexer refused our old client name
+    go back to untried. Clearing fail_reason also drops the key stored in it.
+    """
+    count = (
+        session.query(Release)
+        .filter(Release.status == ReleaseStatus.failed, Release.fail_reason.like("%403 Forbidden%"))
+        .update({Release.status: ReleaseStatus.new, Release.fail_reason: None}, synchronize_session=False)
+    )
+    session.commit()
+    return count
 
 
 def _strip_nzb_extension(title: str) -> str:
@@ -39,16 +59,18 @@ def _next_candidate(session: Session, book_id: int) -> "Release | None":
     return (
         session.query(Release)
         .filter(Release.book_id == book_id, Release.status == ReleaseStatus.new)
-        .order_by(Release.id)
+        # Releases that have never errored go first, so one that keeps failing
+        # to fetch can't block the others.
+        .order_by(Release.fail_reason.isnot(None), Release.id)
         .first()
     )
 
 
 def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
-    """Fetches the release's NZB and pushes it to SABnzbd. On failure, marks
-    the release failed (not blacklisted - a one-off fetch/push error isn't
-    the same as the release itself being bad) so a future retry still sees
-    it as something that was tried and didn't work.
+    """Fetches the release's NZB and pushes it to SABnzbd. A fetch/push error
+    says nothing about the release itself, so it goes back to "new" (with the
+    reason recorded) and can be retried. Only a release that is gone from the
+    indexer is marked failed.
 
     Always re-searches for a fresh download URL first rather than trusting
     the one stored at ingest time - confirmed live 2026-12-20 that it goes
@@ -61,8 +83,8 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
         nzb_bytes = fetch_nzb(fresh_url, client)
         add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client)
     except (httpx.HTTPError, RuntimeError) as e:
-        release.status = ReleaseStatus.failed
-        release.fail_reason = str(e)
+        release.status = ReleaseStatus.failed if isinstance(e, ReleaseExpired) else ReleaseStatus.new
+        release.fail_reason = redact(str(e))
         session.commit()
         raise
 

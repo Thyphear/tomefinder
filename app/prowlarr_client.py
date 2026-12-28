@@ -15,6 +15,10 @@ from app.config import EBOOK_CATEGORY, PROWLARR_API_KEY, PROWLARR_URL
 
 PAGE_SIZE = 100
 
+# NZBFinder returns 403 to httpx's default "python-httpx/x" name (confirmed
+# 2026-12-28), so NZB fetches have to announce themselves as something else.
+USER_AGENT = "Tomefinder/1.0"
+
 
 def iter_ebook_releases(
     client: httpx.Client, max_pages: "int | None" = None
@@ -98,6 +102,11 @@ def fetch_nzb(download_url: str, client: httpx.Client) -> bytes:
     fetch never reaches the indexer. The caller is responsible for handing
     these bytes to the download client directly (see app.sabnzbd_client).
     """
-    resp = client.get(download_url, timeout=60.0, follow_redirects=True)
+    resp = client.get(
+        download_url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=60.0,
+        follow_redirects=True,
+    )
     resp.raise_for_status()
     return resp.content

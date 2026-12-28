@@ -7,7 +7,14 @@ from app import crawl, scheduler
 from app.categories import CURATED_CATEGORIES
 from app.config import TOMEFINDER_API_KEY
 from app.db import SessionLocal, engine, init_db
-from app.grab import NoReleaseAvailable, canonical_name_for_release, grab_book, handle_webhook
+from app.grab import (
+    NoReleaseAvailable,
+    canonical_name_for_release,
+    grab_book,
+    handle_webhook,
+    redact,
+    reset_forbidden_releases,
+)
 from app.models import Book, Release, ReleaseStatus
 
 app = FastAPI(title="Tomefinder")
@@ -16,6 +23,8 @@ app = FastAPI(title="Tomefinder")
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    with SessionLocal() as session:
+        reset_forbidden_releases(session)
     scheduler.start()
 
 
@@ -67,28 +76,6 @@ def stats() -> dict:
         )
         bare_books = total_books - matched_books
         return {"total_books": total_books, "matched": matched_books, "bare": bare_books}
-    finally:
-        session.close()
-
-
-@app.get("/admin/releases/{release_id}")
-def debug_release(release_id: int) -> dict:
-    """Temporary debug aid for the raw_title / SABnzbd job name matching
-    issue found 2026-12-20 - repr() so whitespace/encoding differences show.
-    """
-    session = SessionLocal()
-    try:
-        release = session.get(Release, release_id)
-        if not release:
-            raise HTTPException(status_code=404, detail="Not found")
-        return {
-            "id": release.id,
-            "guid": release.guid,
-            "raw_title": repr(release.raw_title),
-            "status": release.status,
-            "fail_reason": release.fail_reason,
-            "book_id": release.book_id,
-        }
     finally:
         session.close()
 
@@ -186,7 +173,7 @@ def grab(book_id: int) -> dict:
             except NoReleaseAvailable:
                 raise HTTPException(status_code=409, detail="No ungrabbed release left for this book")
             except (httpx.HTTPError, RuntimeError) as e:
-                raise HTTPException(status_code=502, detail=f"Grab failed: {e}")
+                raise HTTPException(status_code=502, detail=f"Grab failed: {redact(str(e))}")
         return {"status": "grabbing", "release_id": release.id}
     finally:
         session.close()
