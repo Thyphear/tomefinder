@@ -1,19 +1,22 @@
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 from sqlalchemy import func
 
-from app import crawl, scheduler
+from app import crawl, releases, scheduler
 from app.categories import CURATED_CATEGORIES
 from app.config import TOMEFINDER_API_KEY
 from app.db import SessionLocal, engine, init_db
 from app.grab import (
     NoReleaseAvailable,
+    blacklist_dead_releases,
     canonical_name_for_release,
     grab_book,
     handle_webhook,
     redact,
     reset_forbidden_releases,
+    retries,
 )
 from app.models import Book, Release, ReleaseStatus
 
@@ -25,6 +28,7 @@ def on_startup() -> None:
     init_db()
     with SessionLocal() as session:
         reset_forbidden_releases(session)
+        blacklist_dead_releases(session)
     scheduler.start()
 
 
@@ -155,6 +159,10 @@ def get_book(book_id: int) -> dict:
             "category": book.category,
             "confidence": book.confidence,
             "grab_status": _grab_status(session, book.id),
+            "grabbing_release_id": session.query(func.max(Release.id))
+            .filter(Release.book_id == book.id, Release.status == ReleaseStatus.grabbing)
+            .scalar(),
+            "search_query": releases.default_query(book),
         }
     finally:
         session.close()
@@ -175,6 +183,69 @@ def grab(book_id: int) -> dict:
             except (httpx.HTTPError, RuntimeError) as e:
                 raise HTTPException(status_code=502, detail=f"Grab failed: {redact(str(e))}")
         return {"status": "grabbing", "release_id": release.id}
+    finally:
+        session.close()
+
+
+@app.get("/books/{book_id}/releases")
+def search_book_releases(book_id: int, q: "str | None" = None) -> dict:
+    session = SessionLocal()
+    try:
+        book = session.get(Book, book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail="Not found")
+        query = (q or "").strip() or releases.default_query(book)
+        with httpx.Client() as client:
+            try:
+                rows = releases.list_releases(session, book, query, client)
+            except httpx.HTTPError as e:
+                raise HTTPException(status_code=502, detail=f"Search failed: {redact(str(e))}")
+        return {"query": query, "releases": rows}
+    finally:
+        session.close()
+
+
+class PickRequest(BaseModel):
+    guid: str
+    indexer_id: int
+    title: str
+    force: bool = False
+
+
+@app.post("/books/{book_id}/releases/grab")
+def grab_picked(book_id: int, pick: PickRequest) -> dict:
+    session = SessionLocal()
+    try:
+        book = session.get(Book, book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail="Not found")
+        with httpx.Client() as client:
+            try:
+                release = releases.pick_release(
+                    session, book, pick.guid, pick.indexer_id, pick.title, pick.force, client
+                )
+            except releases.NeedsConfirm as e:
+                raise HTTPException(status_code=409, detail=str(e))
+            except (httpx.HTTPError, RuntimeError) as e:
+                raise HTTPException(status_code=502, detail=f"Grab failed: {redact(str(e))}")
+        return {"status": "grabbing", "release_id": release.id}
+    finally:
+        session.close()
+
+
+@app.get("/releases/{release_id}")
+def release_status(release_id: int) -> dict:
+    session = SessionLocal()
+    try:
+        release = session.get(Release, release_id)
+        if not release:
+            raise HTTPException(status_code=404, detail="Not found")
+        return {
+            "status": release.status,
+            "fail_reason": redact(release.fail_reason or ""),
+            "title": release.raw_title,
+            "retry_release_id": retries.get(release.id),
+        }
     finally:
         session.close()
 
@@ -362,7 +433,7 @@ INDEX_HTML = """<!DOCTYPE html>
   .modal {
     background: var(--panel);
     border-radius: 12px;
-    max-width: 640px;
+    max-width: 760px;
     width: 100%;
     max-height: 85vh;
     overflow-y: auto;
@@ -395,6 +466,26 @@ INDEX_HTML = """<!DOCTYPE html>
   }
   .grab-area button:disabled { opacity: 0.5; cursor: default; }
   .grab-area .status-text { font-size: 13px; color: var(--muted); }
+  .releases { display: none; margin-top: 18px; border-top: 1px solid #333744; padding-top: 14px; }
+  .releases.open { display: block; }
+  .release-search { display: flex; gap: 8px; }
+  .release-search input {
+    flex: 1; background: var(--bg); border: 1px solid #333744; color: var(--text);
+    padding: 8px 10px; border-radius: 6px; font-size: 13px;
+  }
+  .releases button {
+    background: var(--accent); color: #0d0e12; border: none; padding: 6px 12px;
+    border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .releases button:disabled { opacity: 0.5; cursor: default; }
+  .release-note { font-size: 13px; color: var(--muted); margin: 10px 0 0; }
+  .release { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid #2a2d36; }
+  .release-info { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .release-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .state { font-weight: 600; }
+  .state.blacklisted, .state.failed { color: #e07a7a; }
+  .state.downloaded { color: #6fd68f; }
+  .state.grabbing { color: var(--accent); }
   .empty { padding: 60px 32px; text-align: center; color: var(--muted); }
   .pagination {
     display: flex;
@@ -447,9 +538,18 @@ INDEX_HTML = """<!DOCTYPE html>
           <span class="badge" id="modalBadge"></span>
           <div class="grab-area" id="grabArea">
             <button id="grabBtn">Grab</button>
-            <span class="status-text" id="grabStatusText"></span>
+            <button id="searchBtn">Search releases</button>
           </div>
+          <div class="grab-area"><span class="status-text" id="grabStatusText"></span></div>
         </div>
+      </div>
+      <div class="releases" id="releases">
+        <form class="release-search" id="releaseForm">
+          <input id="releaseQuery" type="text">
+          <button type="submit">Search</button>
+        </form>
+        <div class="release-note" id="releaseNote"></div>
+        <div id="releaseList"></div>
       </div>
       <div class="summary" id="modalSummary"></div>
     </div>
@@ -553,7 +653,7 @@ function renderGrabState(grabStatus) {
     grabStatusText.textContent = 'Grabbing...';
   } else if (grabStatus === 'unavailable') {
     grabBtn.disabled = true;
-    grabStatusText.textContent = 'No releases left to try';
+    grabStatusText.textContent = 'No releases left to try. Use Search releases.';
   }
 }
 
@@ -572,27 +672,138 @@ async function openModal(id) {
   badge.className = 'badge ' + (matched ? 'matched' : 'bare');
   document.getElementById('modalSummary').textContent = book.summary || 'No summary available yet.';
   renderGrabState(book.grab_status);
+  clearTimeout(pollTimer);
+  releasesPanel.classList.remove('open');
+  releaseList.innerHTML = '';
+  releaseNote.textContent = '';
+  releaseQuery.value = book.search_query;
   overlay.classList.add('open');
+  if (book.grabbing_release_id) watchRelease(book.grabbing_release_id, book.id);
 }
 
 grabBtn.addEventListener('click', async () => {
   if (!currentBookId) return;
+  const bookId = currentBookId;
   grabBtn.disabled = true;
   grabStatusText.textContent = 'Grabbing...';
   try {
-    const res = await fetch('/books/' + currentBookId + '/grab', { method: 'POST' });
+    const res = await fetch('/books/' + bookId + '/grab', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (bookId !== currentBookId) return;
     if (res.ok) {
-      grabStatusText.textContent = 'Grabbing...';
+      watchRelease(data.release_id, bookId);
     } else {
-      const err = await res.json().catch(() => ({}));
       grabBtn.disabled = false;
-      grabBtn.textContent = 'Grab';
-      grabStatusText.textContent = err.detail || 'Grab failed';
+      grabStatusText.textContent = data.detail || 'Grab failed';
     }
   } catch (e) {
     grabBtn.disabled = false;
     grabStatusText.textContent = 'Grab failed';
   }
+});
+
+const releasesPanel = document.getElementById('releases');
+const releaseQuery = document.getElementById('releaseQuery');
+const releaseNote = document.getElementById('releaseNote');
+const releaseList = document.getElementById('releaseList');
+let pollTimer;
+let releaseRows = [];
+
+// Release titles come from strangers on the indexers.
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+
+function sizeText(bytes) {
+  if (!bytes) return '?';
+  return bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.ceil(bytes / 1024) + ' KB';
+}
+
+function releaseHtml(r, i) {
+  const meta = [r.indexer, r.published, sizeText(r.size), r.format].filter(Boolean).map(esc).join(' &middot; ');
+  const state = r.status === 'new' && !r.fail_reason ? '' :
+    `<div class="release-meta"><span class="state ${esc(r.status)}">${r.status === 'new' ? 'last try errored' : esc(r.status)}</span> ${esc(r.fail_reason)}</div>`;
+  return `
+    <div class="release">
+      <div class="release-info">${esc(r.title)}<div class="release-meta">${meta}</div>${state}</div>
+      <button data-index="${i}">Grab</button>
+    </div>`;
+}
+
+async function searchReleases() {
+  const bookId = currentBookId;
+  releasesPanel.classList.add('open');
+  releaseNote.textContent = 'Searching the indexers...';
+  releaseList.innerHTML = '';
+  try {
+    const res = await fetch('/books/' + bookId + '/releases?q=' + encodeURIComponent(releaseQuery.value));
+    const data = await res.json().catch(() => ({}));
+    if (bookId !== currentBookId) return;
+    if (!res.ok) { releaseNote.textContent = data.detail || 'Search failed'; return; }
+    releaseRows = data.releases;
+    releaseNote.textContent = releaseRows.length ? releaseRows.length + ' releases, newest first' : 'No releases found. Try a shorter search.';
+    releaseList.innerHTML = releaseRows.map(releaseHtml).join('');
+  } catch (e) {
+    releaseNote.textContent = 'Search failed';
+  }
+}
+
+async function pickRelease(index, button) {
+  const bookId = currentBookId;
+  const r = releaseRows[index];
+  const tried = ['blacklisted', 'downloaded', 'grabbing'].includes(r.status);
+  if (tried && !confirm(`This release is already ${r.status}. Grab it anyway?`)) return;
+  button.disabled = true;
+  grabStatusText.textContent = 'Grabbing...';
+  try {
+    const res = await fetch('/books/' + bookId + '/releases/grab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guid: r.guid, indexer_id: r.indexer_id, title: r.title, force: tried })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (bookId !== currentBookId) return;
+    if (res.ok) {
+      grabBtn.disabled = true;
+      watchRelease(data.release_id, bookId);
+    } else {
+      button.disabled = false;
+      grabStatusText.textContent = data.detail || 'Grab failed';
+    }
+  } catch (e) {
+    button.disabled = false;
+    grabStatusText.textContent = 'Grab failed';
+  }
+}
+
+// Follows a grab until SABnzbd reports back through the webhook.
+function watchRelease(releaseId, bookId, note = '') {
+  clearTimeout(pollTimer);
+  grabStatusText.textContent = note + 'Grabbing...';
+  const poll = async () => {
+    if (bookId !== currentBookId || !overlay.classList.contains('open')) return;
+    const res = await fetch('/releases/' + releaseId).catch(() => null);
+    const r = res && res.ok ? await res.json() : null;
+    if (bookId !== currentBookId) return;
+    if (!r || r.status === 'grabbing') { pollTimer = setTimeout(poll, 3000); return; }
+    if (r.status === 'downloaded') {
+      grabStatusText.textContent = note + 'Downloaded';
+    } else if (r.retry_release_id) {
+      watchRelease(r.retry_release_id, bookId, 'That one failed. Trying another: ');
+      return;
+    } else {
+      grabStatusText.textContent = (r.fail_reason || 'Download failed') + '. Pick another release.';
+    }
+    if (releasesPanel.classList.contains('open')) searchReleases();
+  };
+  pollTimer = setTimeout(poll, 3000);
+}
+
+document.getElementById('searchBtn').addEventListener('click', searchReleases);
+document.getElementById('releaseForm').addEventListener('submit', (e) => { e.preventDefault(); searchReleases(); });
+releaseList.addEventListener('click', (e) => {
+  const button = e.target.closest('button[data-index]');
+  if (button) pickRelease(Number(button.dataset.index), button);
 });
 
 document.getElementById('closeModal').addEventListener('click', () => overlay.classList.remove('open'));

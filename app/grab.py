@@ -21,6 +21,26 @@ class NoReleaseAvailable(Exception):
     pass
 
 
+# Failures the mover script reports that are our problem, not the release's.
+LOCAL_FAILURES = ("Move to ", "complete_dir missing")
+
+# failed release id -> the release grabbed in its place, for the status poll.
+retries: dict = {}
+
+
+def blacklist_dead_releases(session: Session) -> int:
+    """Releases SABnzbd already reported as not downloadable, from before those
+    were blacklisted.
+    """
+    count = (
+        session.query(Release)
+        .filter(Release.status == ReleaseStatus.failed, Release.fail_reason.like("%sabnzbd.org/not-complete%"))
+        .update({Release.status: ReleaseStatus.blacklisted}, synchronize_session=False)
+    )
+    session.commit()
+    return count
+
+
 def redact(text: str) -> str:
     """HTTP errors quote the full request URL, API keys included."""
     return re.sub(r"(?i)\b(apikey|api_key|link|r)=[^&\s'\"]+", r"\1=REDACTED", text)
@@ -51,7 +71,9 @@ def find_release_by_reported_title(session: Session, title: str) -> "Release | N
     return (
         session.query(Release)
         .filter(Release.raw_title == _strip_nzb_extension(title))
-        .one_or_none()
+        # Two indexers can carry the same title; the one downloading wins.
+        .order_by((Release.status == ReleaseStatus.grabbing).desc(), Release.id.desc())
+        .first()
     )
 
 
@@ -130,16 +152,18 @@ def handle_webhook(session: Session, title: str, status: str, reason: "str | Non
         session.commit()
         return {"status": "ok", "release_id": release.id}
 
-    release.status = ReleaseStatus.failed
+    local = (reason or "").startswith(LOCAL_FAILURES)
+    release.status = ReleaseStatus.failed if local else ReleaseStatus.blacklisted
     release.fail_reason = reason
     session.commit()
 
-    retry_release = _next_candidate(session, release.book_id)
+    retry_release = _next_candidate(session, release.book_id) if release.book_id else None
     if not retry_release:
         return {"status": "ok", "release_id": release.id, "retry": "none_left"}
 
     try:
         with httpx.Client() as client:
+            retries[release.id] = retry_release.id
             _do_grab(session, retry_release, client)
     except (httpx.HTTPError, RuntimeError):
         return {"status": "ok", "release_id": release.id, "retry": "also_failed", "retry_release_id": retry_release.id}

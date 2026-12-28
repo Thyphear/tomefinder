@@ -53,6 +53,29 @@ def iter_ebook_releases(
         offset += PAGE_SIZE
 
 
+def search_releases(
+    query: str, client: httpx.Client, indexer_id: "int | None" = None
+) -> list[dict[str, Any]]:
+    """A live ebook search, across every indexer unless one is named."""
+    params: dict[str, Any] = {
+        "query": query,
+        "categories": EBOOK_CATEGORY,
+        "type": "search",
+        "limit": PAGE_SIZE,
+        "offset": 0,
+    }
+    if indexer_id is not None:
+        params["indexerIds"] = indexer_id
+    resp = client.get(
+        f"{PROWLARR_URL}/api/v1/search",
+        params=params,
+        headers={"X-Api-Key": PROWLARR_API_KEY},
+        timeout=90.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
 class ReleaseExpired(RuntimeError):
     """The release is no longer on the indexer (removed, or our record of
     its guid is stale beyond what a title re-search can recover)."""
