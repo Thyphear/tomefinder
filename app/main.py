@@ -12,6 +12,7 @@ from app.grab import (
     NoReleaseAvailable,
     blacklist_dead_releases,
     canonical_name_for_release,
+    detach_wrong_titles,
     flag_foreign_books,
     grab_book,
     handle_webhook,
@@ -36,6 +37,7 @@ def on_startup() -> None:
         blacklist_dead_releases(session)
         purge_audio_fragments(session)
         repair_wrapped_titles(session)
+        detach_wrong_titles(session)
         flag_foreign_books(session)
     scheduler.start()
     watcher.start()

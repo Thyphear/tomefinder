@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from app.matching import normalize, score_candidate
+from app.matching import extends_title, normalize, score_candidate
 from app.parsing import build_search_query
 from app.quality import unwrap_title
 
@@ -99,6 +99,8 @@ def search(raw_title: str, client: httpx.Client) -> "AudibleResult | None":
         if not title:
             continue
         author = ", ".join(a["name"] for a in p.get("authors", [])[:2] if a.get("name")) or None
+        if extends_title(raw_title, title, author):
+            continue
         score = _score(raw_title, query, title, author)
         if best is None or score > best.confidence:
             summary = re.sub(r"<[^>]+>", " ", p.get("merchandising_summary") or "")

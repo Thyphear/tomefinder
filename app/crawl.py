@@ -18,6 +18,7 @@ from app.categories import map_subjects_to_category
 from app.config import AUDIBLE_RATE_LIMIT_SECONDS, MATCH_CONFIDENCE_THRESHOLD
 from app.db import SessionLocal
 from app.googlebooks import search as gb_search
+from app.matching import extends_title
 from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
 from app.parsing import build_search_query, clean_release_title, is_audio_fragment, is_probably_periodical
@@ -201,7 +202,11 @@ def match_release(session, release: Release, client: httpx.Client) -> bool:
             result = gb_result
             source = "googlebooks"
 
-    if result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD:
+    if (
+        result
+        and result.confidence >= MATCH_CONFIDENCE_THRESHOLD
+        and not extends_title(release.raw_title, result.title, result.author)
+    ):
         if source == "openlibrary":
             book = (
                 session.query(Book)

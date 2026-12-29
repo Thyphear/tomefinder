@@ -14,7 +14,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.finder import default_query, find
-from app.matching import normalize
+from app.matching import extends_title, normalize
 from app.models import Book, Release, ReleaseStatus
 from app.naming import canonical_name
 from app.parsing import clean_release_title, is_audio_fragment
@@ -167,7 +167,7 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
             release.guid, release.indexer_id, release.raw_title, client, release.media
         )
         nzb_bytes = fetch_nzb(fresh_url, client)
-        release.nzo_id = add_nzb(nzb_bytes, f"{unwrap_title(release.raw_title)}.nzb", client, release.media)
+        release.nzo_id = add_nzb(nzb_bytes, f"{_job_name(release)}.nzb", client, release.media)
         session.commit()
     except (httpx.HTTPError, RuntimeError) as e:
         release.status = ReleaseStatus.failed if isinstance(e, ReleaseExpired) else ReleaseStatus.new
@@ -294,6 +294,31 @@ def repair_wrapped_titles(session: Session) -> int:
     session.query(Book).filter(Book.id.in_(junk)).delete(synchronize_session=False)
     session.commit()
     return len(junk)
+
+
+def detach_wrong_titles(session: Session) -> int:
+    """Takes sequels and the like off cards for a shorter title, to be matched again."""
+    verified = session.query(Release, Book).join(Book, Release.book_id == Book.id).filter(
+        Book.confidence > 0, Release.status != ReleaseStatus.grabbing
+    )
+    wrong = [release for release, book in verified if extends_title(release.raw_title, book.title, book.author)]
+    for release in wrong:
+        release.book_id = None
+    session.commit()
+    return len(wrong)
+
+
+def _job_name(release: Release) -> str:
+    """What SABnzbd calls the job. Audiobooks often carry no tags, so the
+    library folder is named from this: give the mover "Author - Title".
+    """
+    book = release.book
+    if release.media == "audiobook" and book and book.confidence and book.author:
+        author = book.author.split(",")[0]
+        title = re.sub(r"\s+-\s+", " ", book.title.split(":")[0])
+        edition = " (GraphicAudio)" if re.search(r"graphic ?audio|dramati[sz]ed", release.raw_title, re.I) else ""
+        return re.sub(r'[\\/*?"<>|]', "", f"{author} - {title}{edition}")
+    return unwrap_title(release.raw_title)
 
 
 def flag_foreign_books(session: Session) -> int:
