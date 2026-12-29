@@ -7,15 +7,19 @@ of giving up, same behavior ABR-arr already has for audiobooks.
 """
 
 import re
+import threading
+from datetime import datetime, timedelta
 
 import httpx
 from sqlalchemy.orm import Session
 
+from app.finder import default_query, find
 from app.matching import normalize
 from app.models import Book, Release, ReleaseStatus
 from app.naming import canonical_name
-from app.parsing import is_audio_fragment
+from app.parsing import clean_release_title, is_audio_fragment
 from app.prowlarr_client import ReleaseExpired, fetch_nzb, refresh_download_url
+from app.quality import is_foreign, release_rank, unwrap_title
 from app.sabnzbd_client import add_nzb
 
 
@@ -28,6 +32,13 @@ LOCAL_FAILURES = ("Move to ", "complete_dir missing")
 
 # failed release id -> the release grabbed in its place, for the status poll.
 retries: dict = {}
+
+# The webhook and the SABnzbd watcher can report the same download at once.
+_finish_lock = threading.RLock()
+
+# Stop switching to other copies after this many tries in RETRY_WINDOW.
+MAX_TRIES = 6
+RETRY_WINDOW = timedelta(hours=2)
 
 
 def reset_not_found_releases(session: Session) -> int:
@@ -114,18 +125,24 @@ def find_release_by_reported_title(session: Session, title: str, media: str = "e
     downloading = session.query(Release).filter(
         Release.status == ReleaseStatus.grabbing, Release.media == media
     )
-    return next((r for r in downloading if normalize(r.raw_title) == normalize(name)), None)
-
-
-def _next_candidate(session: Session, book_id: int) -> "Release | None":
-    return (
-        session.query(Release)
-        .filter(Release.book_id == book_id, Release.status == ReleaseStatus.new)
-        # Releases that have never errored go first, so one that keeps failing
-        # to fetch can't block the others.
-        .order_by(Release.fail_reason.isnot(None), Release.id)
-        .first()
+    return next(
+        (r for r in downloading if normalize(name) in (normalize(r.raw_title), normalize(unwrap_title(r.raw_title)))),
+        None,
     )
+
+
+def _candidates(session: Session, book_id: int) -> list:
+    releases = session.query(Release).filter(Release.book_id == book_id, Release.status == ReleaseStatus.new)
+    return sorted(releases, key=release_rank)
+
+
+def _search_for_more(session: Session, book_id: int, client: httpx.Client) -> None:
+    """Looks for copies posted since the card was made."""
+    book = session.get(Book, book_id)
+    try:
+        find(session, default_query(book), book.media, client)
+    except httpx.HTTPError:
+        session.rollback()
 
 
 def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
@@ -139,13 +156,19 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
     stale within roughly an hour (see refresh_download_url's docstring).
     """
     release.status = ReleaseStatus.grabbing
+    release.requested_at = datetime.utcnow()
+    release.nzo_id = None
+    release.stage = "Starting"
+    release.progress = 0
+    release.fail_reason = None
     session.commit()
     try:
         fresh_url = refresh_download_url(
             release.guid, release.indexer_id, release.raw_title, client, release.media
         )
         nzb_bytes = fetch_nzb(fresh_url, client)
-        add_nzb(nzb_bytes, f"{release.raw_title}.nzb", client, release.media)
+        release.nzo_id = add_nzb(nzb_bytes, f"{unwrap_title(release.raw_title)}.nzb", client, release.media)
+        session.commit()
     except (httpx.HTTPError, RuntimeError) as e:
         release.status = ReleaseStatus.failed if isinstance(e, ReleaseExpired) else ReleaseStatus.new
         release.fail_reason = redact(str(e))
@@ -154,15 +177,30 @@ def _do_grab(session: Session, release: Release, client: httpx.Client) -> None:
 
 
 def grab_book(session: Session, book_id: int, client: httpx.Client) -> Release:
-    """Grabs the first untried release for a book. Raises NoReleaseAvailable
-    if every release for this book has already failed or been blacklisted.
+    """Grabs the best copy of a book, moving down the list if one can't be
+    fetched. Raises NoReleaseAvailable if every copy has failed.
     """
-    release = _next_candidate(session, book_id)
-    if not release:
+    running = (
+        session.query(Release)
+        .filter(Release.book_id == book_id, Release.status == ReleaseStatus.grabbing)
+        .first()
+    )
+    if running:
+        return running
+    candidates = _candidates(session, book_id)
+    if not candidates:
+        _search_for_more(session, book_id, client)
+        candidates = _candidates(session, book_id)
+    if not candidates:
         raise NoReleaseAvailable(f"No ungrabbed release left for book {book_id}")
 
-    _do_grab(session, release, client)
-    return release
+    for release in candidates[:3]:
+        try:
+            _do_grab(session, release, client)
+            return release
+        except (httpx.HTTPError, RuntimeError) as e:
+            error = e
+    raise error
 
 
 def canonical_name_for_release(session: Session, title: str) -> "str | None":
@@ -180,36 +218,93 @@ def canonical_name_for_release(session: Session, title: str) -> "str | None":
     return canonical_name(book.author, book.title, book.published_year)
 
 
+def _try_another(session: Session, release: Release, client: httpx.Client) -> dict:
+    if not release.book_id:
+        return {"status": "ok", "release_id": release.id, "retry": "none_left"}
+    tries = (
+        session.query(Release)
+        .filter(Release.book_id == release.book_id, Release.requested_at > datetime.utcnow() - RETRY_WINDOW)
+        .count()
+    )
+    candidates = []
+    if tries < MAX_TRIES:
+        candidates = _candidates(session, release.book_id)
+        if not candidates:
+            _search_for_more(session, release.book_id, client)
+            candidates = _candidates(session, release.book_id)
+    for other in candidates[:3]:
+        retries[release.id] = other.id
+        try:
+            _do_grab(session, other, client)
+        except (httpx.HTTPError, RuntimeError):
+            continue
+        return {"status": "ok", "release_id": release.id, "retry": "grabbing", "retry_release_id": other.id}
+    if candidates:
+        return {"status": "ok", "release_id": release.id, "retry": "also_failed", "retry_release_id": retries[release.id]}
+    return {"status": "ok", "release_id": release.id, "retry": "none_left"}
+
+
+def finish(
+    session: Session, release: Release, status: str, reason: "str | None", client: httpx.Client
+) -> dict:
+    """Records how a download ended and, if it was the copy's fault, tries another."""
+    with _finish_lock:
+        session.refresh(release)
+        if status == "completed":
+            release.status = ReleaseStatus.downloaded
+            release.fail_reason = None
+            session.commit()
+            return {"status": "ok", "release_id": release.id}
+        if release.status != ReleaseStatus.grabbing:
+            return {"status": "ok", "release_id": release.id, "retry": "already_handled"}
+        local = (reason or "").startswith(LOCAL_FAILURES)
+        release.status = ReleaseStatus.failed if local else ReleaseStatus.blacklisted
+        release.fail_reason = reason
+        session.commit()
+        return _try_another(session, release, client)
+
+
 def handle_webhook(
     session: Session, title: str, status: str, reason: "str | None", media: str = "ebook"
 ) -> dict:
-    """Matches the SABnzbd script's reported title back to a Release (same
-    raw_title convention ABR-arr already uses: the NZB filename SABnzbd
-    reports is, in practice, the release title Prowlarr gave us).
+    """Matches the SABnzbd script's reported title back to a Release (the NZB
+    filename SABnzbd reports is the release title we gave it).
     """
     release = find_release_by_reported_title(session, title, media)
     if not release:
         return {"status": "ignored", "reason": "no matching release found", "title": title}
+    with httpx.Client() as client:
+        return finish(session, release, status, reason, client)
 
-    if status == "completed":
-        release.status = ReleaseStatus.downloaded
-        session.commit()
-        return {"status": "ok", "release_id": release.id}
 
-    local = (reason or "").startswith(LOCAL_FAILURES)
-    release.status = ReleaseStatus.failed if local else ReleaseStatus.blacklisted
-    release.fail_reason = reason
+def repair_wrapped_titles(session: Session) -> int:
+    """Cards named after a post wrapper ("(02/14)", "549,76 MB") are dropped so
+    their releases get matched again under the real name.
+    """
+    wrapped = [r for r in session.query(Release) if unwrap_title(r.raw_title) != r.raw_title]
+    old = {r.book_id for r in wrapped if r.book_id}
+    books = session.query(Book).filter(Book.id.in_(old)).all() if old else []
+    junk = {b.id for b in books if re.match(r"^[\d.,]+ [KMG]B$|^[\[(]\d+/\d+", b.title)}
+    if not junk:
+        return 0
+    for release in session.query(Release).filter(Release.book_id.in_(junk)):
+        release.book_id = None
+        release.cleaned_query = clean_release_title(release.raw_title)
+    session.flush()
+    session.query(Book).filter(Book.id.in_(junk)).delete(synchronize_session=False)
     session.commit()
+    return len(junk)
 
-    retry_release = _next_candidate(session, release.book_id) if release.book_id else None
-    if not retry_release:
-        return {"status": "ok", "release_id": release.id, "retry": "none_left"}
 
-    try:
-        with httpx.Client() as client:
-            retries[release.id] = retry_release.id
-            _do_grab(session, retry_release, client)
-    except (httpx.HTTPError, RuntimeError):
-        return {"status": "ok", "release_id": release.id, "retry": "also_failed", "retry_release_id": retry_release.id}
-
-    return {"status": "ok", "release_id": release.id, "retry": "grabbing", "retry_release_id": retry_release.id}
+def flag_foreign_books(session: Session) -> int:
+    """Marks cards whose every release says it is not English."""
+    foreign: dict = {}
+    for book_id, title in session.query(Release.book_id, Release.raw_title).filter(Release.book_id.isnot(None)):
+        foreign[book_id] = foreign.get(book_id, True) and is_foreign(title)
+    ids = [book_id for book_id, value in foreign.items() if value]
+    for start in range(0, len(ids), 500):
+        session.query(Book).filter(Book.id.in_(ids[start:start + 500])).update(
+            {Book.foreign_only: True}, synchronize_session=False
+        )
+    session.commit()
+    return len(ids)

@@ -8,6 +8,7 @@ import httpx
 
 from app.matching import normalize, score_candidate
 from app.parsing import build_search_query
+from app.quality import unwrap_title
 
 AUDIBLE_URL = "https://api.audible.com/1.0/catalog/products"
 
@@ -32,7 +33,7 @@ class AudibleResult:
 
 
 def _strip_noise(raw_title: str) -> str:
-    text = re.sub(r"(\.nzb)?(-[0-9a-f]{6})?$", "", raw_title)
+    text = re.sub(r"(\.nzb)?(-[0-9a-f]{6})?$", "", unwrap_title(raw_title))
     # "-53Life.m4b" style poster tag and extension.
     text = re.sub(r"(-\w+)?\.(m4b|mp3|m4a)$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\[?graphic ?audio[^\]]*\]?|\bpart \d+\b", " ", text, flags=re.IGNORECASE)

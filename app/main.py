@@ -4,18 +4,20 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy import func
 
-from app import crawl, releases, scheduler
+from app import crawl, finder, releases, scheduler, watcher
 from app.categories import CURATED_CATEGORIES
-from app.config import MEDIA_CATEGORIES, TOMEFINDER_API_KEY
+from app.config import LIBRARY_URL, MEDIA_CATEGORIES, TOMEFINDER_API_KEY
 from app.db import SessionLocal, engine, init_db
 from app.grab import (
     NoReleaseAvailable,
     blacklist_dead_releases,
     canonical_name_for_release,
+    flag_foreign_books,
     grab_book,
     handle_webhook,
     purge_audio_fragments,
     redact,
+    repair_wrapped_titles,
     reset_forbidden_releases,
     reset_not_found_releases,
     retries,
@@ -33,7 +35,10 @@ def on_startup() -> None:
         reset_not_found_releases(session)
         blacklist_dead_releases(session)
         purge_audio_fragments(session)
+        repair_wrapped_titles(session)
+        flag_foreign_books(session)
     scheduler.start()
+    watcher.start()
 
 
 @app.get("/health")
@@ -102,14 +107,26 @@ def list_books(
     limit: int = 50,
     offset: int = 0,
     media: str = "ebook",
+    everything: bool = False,
 ):
     session = SessionLocal()
     try:
         query = session.query(Book).filter(Book.media == media)
         if category:
             query = query.filter(Book.category == category)
-        if q:
-            query = query.filter(Book.title.ilike(f"%{q}%"))
+        # Every word, in the title or the author, in any order.
+        for word in (q or "").split():
+            query = query.filter(Book.title.ilike(f"%{word}%") | Book.author.ilike(f"%{word}%"))
+        hidden = 0
+        if not everything:
+            found = query.count()
+            query = query.filter(
+                Book.foreign_only.is_(False),
+                Book.open_library_key.isnot(None)
+                | Book.google_books_id.isnot(None)
+                | Book.dedupe_key.like("audio:asin:%"),
+            )
+            hidden = found - query.count()
         if matched:
             query = query.filter(
                 (Book.open_library_key.isnot(None))
@@ -122,22 +139,91 @@ def list_books(
             query = query.filter(Book.cover_url.isnot(None), Book.cover_url != "")
         total = query.count()
         books = query.order_by(Book.id.desc()).offset(offset).limit(limit).all()
-        return {
-            "total": total,
-            "books": [
-                {
-                    "id": b.id,
-                    "title": b.title,
-                    "author": b.author,
-                    "cover_url": b.cover_url,
-                    "category": b.category,
-                    "confidence": b.confidence,
-                }
-                for b in books
-            ],
-        }
+        return {"total": total, "hidden": hidden, "books": [_card(b) for b in books]}
     finally:
         session.close()
+
+
+def _card(b: Book) -> dict:
+    return {
+        "id": b.id,
+        "title": b.title,
+        "author": b.author,
+        "cover_url": b.cover_url,
+        "category": b.category,
+        "confidence": b.confidence,
+    }
+
+
+@app.post("/find")
+def find_online(q: str, media: str = "ebook") -> dict:
+    """Searches the indexers live, for books the catalog doesn't have yet."""
+    if media not in MEDIA_CATEGORIES:
+        raise HTTPException(status_code=422, detail="media must be ebook or audiobook")
+    if len(q.strip()) < 3:
+        raise HTTPException(status_code=422, detail="Type at least 3 letters")
+    with SessionLocal() as session, httpx.Client() as client:
+        try:
+            books = finder.find(session, q.strip(), media, client)
+        except httpx.HTTPError as e:
+            raise HTTPException(status_code=502, detail=f"Search failed: {redact(str(e))}")
+        return {"books": [_card(b) for b in books]}
+
+
+def _plain_reason(reason: str) -> str:
+    if "not-complete" in reason or "not on your server" in reason.lower():
+        return "Every copy tried was incomplete."
+    if reason.startswith(("Move to ", "complete_dir missing")):
+        return "It downloaded but could not be put in the library."
+    if "no longer" in reason:
+        return "The copy is gone from the source."
+    return redact(reason)[:200]
+
+
+@app.get("/downloads")
+def downloads() -> dict:
+    """One line per requested book: where its latest try stands."""
+    with SessionLocal() as session:
+        asked = (
+            session.query(Release)
+            .filter(Release.requested_at.isnot(None), Release.book_id.isnot(None))
+            .order_by(Release.requested_at.desc(), Release.id.desc())
+            .limit(300)
+            .all()
+        )
+        by_book: dict = {}
+        for release in asked:
+            by_book.setdefault(release.book_id, []).append(release)
+        rows = []
+        for book_id, tries in list(by_book.items())[:50]:
+            book = session.get(Book, book_id)
+            if not book:
+                continue
+            done = next((r for r in tries if r.status == ReleaseStatus.downloaded), None)
+            running = next((r for r in tries if r.status == ReleaseStatus.grabbing), None)
+            latest = running or done or tries[0]
+            if running:
+                state, message = "working", f"{running.stage or 'Starting'}"
+                if running.stage == "Downloading":
+                    message += f" {running.progress or 0}%"
+                if len(tries) > 1:
+                    message += " (trying another copy)"
+            elif done:
+                state, message = "ready", "Ready in the library"
+            else:
+                state = "failed"
+                message = _plain_reason(latest.fail_reason or "") or "The download did not finish."
+            rows.append(
+                {
+                    **_card(book),
+                    "media": book.media,
+                    "state": state,
+                    "message": message,
+                    "progress": latest.progress if state == "working" else None,
+                    "requested_at": latest.requested_at.isoformat() + "Z",
+                }
+            )
+        return {"library_url": LIBRARY_URL, "downloads": rows}
 
 
 def _grab_status(session, book_id: int) -> str:
@@ -171,6 +257,7 @@ def get_book(book_id: int) -> dict:
             "confidence": book.confidence,
             "media": book.media,
             "grab_status": _grab_status(session, book.id),
+            "library_url": LIBRARY_URL,
             "grabbing_release_id": session.query(func.max(Release.id))
             .filter(Release.book_id == book.id, Release.status == ReleaseStatus.grabbing)
             .scalar(),
@@ -377,7 +464,7 @@ INDEX_HTML = """<!DOCTYPE html>
     cursor: pointer;
     user-select: none;
   }
-  .controls label input[type="checkbox"] { width: auto; padding: 0; }
+  .controls label input[type="checkbox"] { width: auto; padding: 0; flex: none; min-width: 0; }
   .count {
     padding: 0 32px;
     margin: 14px 0 0;
@@ -437,6 +524,23 @@ INDEX_HTML = """<!DOCTYPE html>
     margin-top: 4px;
   }
   .badge.matched { background: #1f3a2a; color: #6fd68f; }
+  .find { display: block; margin: 0 auto 8px; background: var(--accent); color: #0d0e12; border: none; padding: 12px 20px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .find:disabled { opacity: 0.6; cursor: default; }
+  .find[hidden] { display: none; }
+  .downloads { display: none; padding: 16px 32px 48px; max-width: 720px; }
+  body.downloads-view .downloads { display: block; }
+  body.downloads-view .grid, body.downloads-view .pagination, body.downloads-view .controls,
+  body.downloads-view .count, body.downloads-view .find { display: none; }
+  .dl { display: flex; gap: 14px; padding: 14px 0; border-bottom: 1px solid #2a2d36; cursor: pointer; }
+  .dl .cover { width: 56px; flex-shrink: 0; align-self: flex-start; }
+  .dl .info { flex: 1; min-width: 0; }
+  .dl .msg { font-size: 14px; margin-top: 6px; }
+  .dl.ready .msg { color: #6fd68f; }
+  .dl.failed .msg { color: #e07a7a; }
+  .dl.working .msg { color: var(--accent); }
+  .bar { height: 6px; background: var(--card); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar div { height: 100%; background: var(--accent); }
+  .grab-area a { color: #6fd68f; font-size: 13px; }
   .badge.bare { background: #3a2a1f; color: #d6a66f; }
   .overlay {
     display: none;
@@ -505,6 +609,14 @@ INDEX_HTML = """<!DOCTYPE html>
   .state.blacklisted, .state.failed { color: #e07a7a; }
   .state.downloaded { color: #6fd68f; }
   .state.grabbing { color: var(--accent); }
+  @media (max-width: 600px) {
+    header { padding: 12px 14px; position: static; }
+    header p { display: none; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 12px; padding: 14px; }
+    .count, .downloads { padding-left: 14px; padding-right: 14px; }
+    .modal { padding: 18px; }
+    .modal .cover { width: 90px; }
+  }
   .empty { padding: 60px 32px; text-align: center; color: var(--muted); }
   .pagination {
     display: flex;
@@ -529,21 +641,22 @@ INDEX_HTML = """<!DOCTYPE html>
 <body>
   <header>
     <h1>Tomefinder</h1>
-    <p>What's actually available to grab right now, straight from the indexers.</p>
+    <p>Find a book, press Get it, and watch it under My downloads.</p>
     <div class="media-toggle" id="mediaToggle">
       <button data-media="ebook">Ebooks</button>
       <button data-media="audiobook">Audiobooks</button>
+      <button data-media="downloads">My downloads</button>
     </div>
     <div class="controls">
-      <input id="search" type="text" placeholder="Search titles...">
+      <input id="search" type="text" placeholder="Search by title or author...">
       <select id="category"><option value="">All categories</option></select>
-      <label><input id="matchedOnly" type="checkbox"> Matched only</label>
-      <label><input id="summaryOnly" type="checkbox"> Has summary</label>
-      <label><input id="coverOnly" type="checkbox"> Has cover</label>
+      <label><input id="everything" type="checkbox"> Show unverified and non-English</label>
     </div>
   </header>
   <div class="count" id="count"></div>
   <div class="grid" id="grid"></div>
+  <button class="find" id="findBtn" hidden></button>
+  <div class="downloads" id="downloads"></div>
   <div class="pagination">
     <button id="prevPage">&larr; Prev</button>
     <span id="pageInfo"></span>
@@ -560,10 +673,11 @@ INDEX_HTML = """<!DOCTYPE html>
           <div class="author" id="modalAuthor"></div>
           <span class="badge" id="modalBadge"></span>
           <div class="grab-area" id="grabArea">
-            <button id="grabBtn">Grab</button>
-            <button id="searchBtn">Search releases</button>
+            <button id="grabBtn">Get it</button>
+            <button id="searchBtn">Other copies</button>
           </div>
           <div class="grab-area"><span class="status-text" id="grabStatusText"></span></div>
+          <div class="grab-area"><a id="libraryLink" target="_blank" rel="noopener" hidden>Open the library</a></div>
         </div>
       </div>
       <div class="releases" id="releases">
@@ -583,9 +697,10 @@ const grid = document.getElementById('grid');
 const countEl = document.getElementById('count');
 const searchInput = document.getElementById('search');
 const categorySelect = document.getElementById('category');
-const matchedOnly = document.getElementById('matchedOnly');
-const summaryOnly = document.getElementById('summaryOnly');
-const coverOnly = document.getElementById('coverOnly');
+const everything = document.getElementById('everything');
+const findBtn = document.getElementById('findBtn');
+const downloadsEl = document.getElementById('downloads');
+const libraryLink = document.getElementById('libraryLink');
 const overlay = document.getElementById('overlay');
 const prevPageBtn = document.getElementById('prevPage');
 const nextPageBtn = document.getElementById('nextPage');
@@ -597,55 +712,100 @@ let media = localStorage.getItem('media') === 'audiobook' ? 'audiobook' : 'ebook
 
 function coverHtml(book) {
   if (book.cover_url) {
-    return `<img src="${book.cover_url}" alt="">`;
+    return `<img src="${esc(book.cover_url)}" alt="">`;
   }
   const label = (book.title || '?').slice(0, 40);
-  return `<div class="placeholder">${label}</div>`;
+  return `<div class="placeholder">${esc(label)}</div>`;
 }
 
 function cardHtml(book) {
-  const matched = book.confidence && book.confidence > 0;
-  const badge = matched
-    ? `<span class="badge matched">matched</span>`
-    : `<span class="badge bare">unverified</span>`;
+  const badge = book.confidence > 0 ? '' : '<span class="badge bare">unverified</span>';
   return `
     <div class="card" data-id="${book.id}">
       <div class="cover${book.cover_url ? '' : ' placeholder'}${media === 'audiobook' ? ' square' : ''}">${coverHtml(book)}</div>
-      <div class="title">${book.title || 'Untitled'}</div>
-      <div class="author">${book.author || ''}</div>
+      <div class="title">${esc(book.title || 'Untitled')}</div>
+      <div class="author">${esc(book.author || '')}</div>
       ${badge}
     </div>`;
+}
+
+function showBooks(books, emptyText) {
+  grid.innerHTML = books.length ? books.map(cardHtml).join('') : `<div class="empty">${esc(emptyText)}</div>`;
+  grid.querySelectorAll('.card').forEach(el => {
+    el.addEventListener('click', () => openModal(el.dataset.id));
+  });
 }
 
 async function loadBooks() {
   const params = new URLSearchParams();
   if (searchInput.value.trim()) params.set('q', searchInput.value.trim());
   if (categorySelect.value) params.set('category', categorySelect.value);
-  if (matchedOnly.checked) params.set('matched', 'true');
-  if (summaryOnly.checked) params.set('has_summary', 'true');
-  if (coverOnly.checked) params.set('has_cover', 'true');
+  if (everything.checked) params.set('everything', 'true');
   params.set('media', media);
   params.set('limit', String(PAGE_SIZE));
   params.set('offset', String(currentOffset));
   const asked = media;
   const res = await fetch('/books?' + params.toString());
-  const { total, books } = await res.json();
+  const { total, books, hidden } = await res.json();
   if (asked !== media) return;
 
   const rangeStart = total === 0 ? 0 : currentOffset + 1;
   const rangeEnd = Math.min(currentOffset + PAGE_SIZE, total);
   countEl.textContent = total === 0 ? '0 books' : `Showing ${rangeStart}-${rangeEnd} of ${total} books`;
+  if (hidden && searchInput.value.trim()) countEl.textContent += ` (${hidden} unverified or non-English hidden)`;
 
-  grid.innerHTML = books.length
-    ? books.map(cardHtml).join('')
-    : '<div class="empty">Nothing matches that yet.</div>';
-  grid.querySelectorAll('.card').forEach(el => {
-    el.addEventListener('click', () => openModal(el.dataset.id));
-  });
+  showBooks(books, 'Not in the list yet.');
+  const q = searchInput.value.trim();
+  findBtn.hidden = q.length < 3;
+  findBtn.disabled = false;
+  findBtn.textContent = `Not here? Search everywhere for "${q}"`;
 
   prevPageBtn.disabled = currentOffset === 0;
   nextPageBtn.disabled = rangeEnd >= total;
   pageInfoEl.textContent = total === 0 ? '' : `Page ${Math.floor(currentOffset / PAGE_SIZE) + 1} of ${Math.max(Math.ceil(total / PAGE_SIZE), 1)}`;
+}
+
+async function findOnline() {
+  const q = searchInput.value.trim();
+  const asked = media;
+  findBtn.disabled = true;
+  findBtn.textContent = 'Searching everywhere, this can take a minute...';
+  const res = await fetch('/find?media=' + asked + '&q=' + encodeURIComponent(q), { method: 'POST' }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (asked !== media || q !== searchInput.value.trim()) return;
+  if (!res || !res.ok) {
+    findBtn.disabled = false;
+    findBtn.textContent = (data.detail || 'Search failed') + '. Try again';
+    return;
+  }
+  countEl.textContent = `${data.books.length} found for "${q}"`;
+  showBooks(data.books, 'Nobody has posted that one. Try a shorter title, or check back later.');
+  pageInfoEl.textContent = '';
+  prevPageBtn.disabled = nextPageBtn.disabled = true;
+  findBtn.hidden = true;
+}
+
+let downloadsTimer;
+async function loadDownloads() {
+  clearTimeout(downloadsTimer);
+  if (media !== 'downloads') return;
+  const res = await fetch('/downloads').catch(() => null);
+  if (res && res.ok) {
+    const { downloads, library_url } = await res.json();
+    if (media !== 'downloads') return;
+    downloadsEl.innerHTML = (downloads.length ? downloads.map(d => `
+      <div class="dl ${esc(d.state)}" data-id="${d.id}">
+        <div class="cover${d.media === 'audiobook' ? ' square' : ''}">${coverHtml(d)}</div>
+        <div class="info">
+          <div>${esc(d.title)}</div>
+          <div class="release-meta">${esc(d.author || '')} &middot; ${d.media === 'audiobook' ? 'Audiobook' : 'Ebook'} &middot; ${esc(new Date(d.requested_at).toLocaleString())}</div>
+          <div class="msg">${esc(d.message)}</div>
+          ${d.state === 'working' ? `<div class="bar"><div style="width:${Number(d.progress) || 0}%"></div></div>` : ''}
+        </div>
+      </div>`).join('') : '<div class="empty">Nothing requested yet.</div>')
+      + `<p><a href="${esc(library_url)}" target="_blank" rel="noopener" style="color:var(--accent)">Open the library</a></p>`;
+  }
+  downloadsTimer = setTimeout(loadDownloads, 4000);
 }
 
 function resetToFirstPage() {
@@ -670,17 +830,17 @@ const grabStatusText = document.getElementById('grabStatusText');
 
 function renderGrabState(grabStatus) {
   grabBtn.disabled = false;
-  grabBtn.textContent = 'Grab';
+  grabBtn.textContent = 'Get it';
   grabStatusText.textContent = '';
+  libraryLink.hidden = grabStatus !== 'downloaded';
   if (grabStatus === 'downloaded') {
     grabBtn.disabled = true;
-    grabStatusText.textContent = 'Downloaded';
+    grabStatusText.textContent = 'Ready in the library';
   } else if (grabStatus === 'grabbing') {
     grabBtn.disabled = true;
-    grabStatusText.textContent = 'Grabbing...';
+    grabStatusText.textContent = 'Downloading...';
   } else if (grabStatus === 'unavailable') {
-    grabBtn.disabled = true;
-    grabStatusText.textContent = 'No releases left to try. Use Search releases.';
+    grabStatusText.textContent = 'Earlier copies failed. Get it will look for a new one.';
   }
 }
 
@@ -698,6 +858,7 @@ async function openModal(id) {
   badge.textContent = matched ? 'matched' : 'unverified match';
   badge.className = 'badge ' + (matched ? 'matched' : 'bare');
   document.getElementById('modalSummary').textContent = book.summary || 'No summary available yet.';
+  libraryLink.href = book.library_url;
   renderGrabState(book.grab_status);
   clearTimeout(pollTimer);
   releasesPanel.classList.remove('open');
@@ -721,6 +882,7 @@ grabBtn.addEventListener('click', async () => {
       watchRelease(data.release_id, bookId);
     } else {
       grabBtn.disabled = false;
+      if (res.status === 409) data.detail = 'No working copy right now. Try again in a few days.';
       grabStatusText.textContent = data.detail || 'Grab failed';
     }
   } catch (e) {
@@ -806,7 +968,7 @@ async function pickRelease(index, button) {
 // Follows a grab until SABnzbd reports back through the webhook.
 function watchRelease(releaseId, bookId, note = '') {
   clearTimeout(pollTimer);
-  grabStatusText.textContent = note + 'Grabbing...';
+  grabStatusText.textContent = note + 'Downloading... you can close this and check My downloads.';
   const poll = async () => {
     if (bookId !== currentBookId || !overlay.classList.contains('open')) return;
     const res = await fetch('/releases/' + releaseId).catch(() => null);
@@ -814,12 +976,13 @@ function watchRelease(releaseId, bookId, note = '') {
     if (bookId !== currentBookId) return;
     if (!r || r.status === 'grabbing') { pollTimer = setTimeout(poll, 3000); return; }
     if (r.status === 'downloaded') {
-      grabStatusText.textContent = note + 'Downloaded';
+      grabStatusText.textContent = note + 'Ready in the library';
+      libraryLink.hidden = false;
     } else if (r.retry_release_id) {
       watchRelease(r.retry_release_id, bookId, 'That one failed. Trying another: ');
       return;
     } else {
-      grabStatusText.textContent = (r.fail_reason || 'Download failed') + '. Pick another release.';
+      grabStatusText.textContent = 'That did not work. See My downloads, or try Other copies.';
     }
     if (releasesPanel.classList.contains('open')) searchReleases();
   };
@@ -842,9 +1005,12 @@ searchInput.addEventListener('input', () => {
   debounce = setTimeout(resetToFirstPage, 300);
 });
 categorySelect.addEventListener('change', resetToFirstPage);
-matchedOnly.addEventListener('change', resetToFirstPage);
-summaryOnly.addEventListener('change', resetToFirstPage);
-coverOnly.addEventListener('change', resetToFirstPage);
+everything.addEventListener('change', resetToFirstPage);
+findBtn.addEventListener('click', findOnline);
+downloadsEl.addEventListener('click', (e) => {
+  const row = e.target.closest('.dl');
+  if (row) openModal(row.dataset.id);
+});
 prevPageBtn.addEventListener('click', () => {
   currentOffset = Math.max(currentOffset - PAGE_SIZE, 0);
   loadBooks();
@@ -857,14 +1023,16 @@ nextPageBtn.addEventListener('click', () => {
 const mediaToggle = document.getElementById('mediaToggle');
 function showMedia() {
   mediaToggle.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.media === media));
+  document.body.classList.toggle('downloads-view', media === 'downloads');
+  loadDownloads();
 }
 mediaToggle.addEventListener('click', (e) => {
   const button = e.target.closest('button[data-media]');
   if (!button) return;
   media = button.dataset.media;
-  localStorage.setItem('media', media);
+  if (media !== 'downloads') localStorage.setItem('media', media);
   showMedia();
-  resetToFirstPage();
+  if (media !== 'downloads') { grid.innerHTML = ''; resetToFirstPage(); }
 });
 
 showMedia();

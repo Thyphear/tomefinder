@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from app.config import MEDIA_CATEGORIES, PROWLARR_API_KEY, PROWLARR_URL
+from app.quality import unwrap_title
 
 PAGE_SIZE = 100
 
@@ -87,8 +88,8 @@ def search_variants(title: str) -> list[str]:
     return nothing for their own full names ("...-53Life.mp3", confirmed
     2026-12-28), so one exact-name search is not enough to find a release again.
     """
-    variants = [title]
-    text = re.sub(r"(-[^-\s.]+)?\.(mp3|m4b|m4a|epub|azw3|mobi|pdf)$", "", title, flags=re.IGNORECASE)
+    variants = [title, unwrap_title(title)]
+    text = re.sub(r"(-[^-\s.]+)?\.(mp3|m4b|m4a|epub|azw3|mobi|pdf)$", "", unwrap_title(title), flags=re.IGNORECASE)
     variants.append(text)
     text = re.sub(r"(?<=\S)-[^-\s]+$", "", text)  # poster tag without an extension
     variants.append(text)

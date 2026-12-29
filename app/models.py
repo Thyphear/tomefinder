@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Column,
+    Boolean,
     DateTime,
     Enum,
     Float,
@@ -42,6 +43,8 @@ class Book(Base):
     category = Column(String, nullable=True)
     confidence = Column(Float, nullable=True)
     published_year = Column(Integer, nullable=True)
+    # True when every release behind the card says it is not English.
+    foreign_only = Column(Boolean, default=False, server_default="0", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     releases = relationship("Release", back_populates="book")
@@ -64,6 +67,11 @@ class Release(Base):
     publish_date = Column(DateTime, nullable=True)
     status = Column(Enum(ReleaseStatus), default=ReleaseStatus.new, nullable=False)
     fail_reason = Column(String, nullable=True)
+    # Set when someone asks for it; how the download is followed in SABnzbd.
+    requested_at = Column(DateTime, nullable=True)
+    nzo_id = Column(String, nullable=True)
+    stage = Column(String, nullable=True)
+    progress = Column(Integer, nullable=True)
     book_id = Column(Integer, ForeignKey("books.id"), nullable=True, index=True)
     first_seen = Column(DateTime, default=datetime.utcnow)
     last_seen = Column(DateTime, default=datetime.utcnow)

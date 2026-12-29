@@ -9,6 +9,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.crawl import _parse_publish_date
+from app.finder import default_query
 from app.grab import _do_grab
 from app.models import Book, Release, ReleaseStatus
 from app.parsing import clean_release_title, is_audio_fragment
@@ -19,12 +20,6 @@ FORMATS = ("epub", "azw3", "mobi", "pdf", "azw", "cbz", "cbr", "djvu")
 
 class NeedsConfirm(Exception):
     """Already tried; grabbing it again takes an explicit override."""
-
-
-def default_query(book: Book) -> str:
-    author = (book.author or "").split(",")[0]
-    # Indexers drop apostrophes from names, so searching with one finds nothing.
-    return re.sub(r"['\u2019]", "", f"{author} {book.title or ''}").strip()
 
 
 def _format(title: str) -> "str | None":

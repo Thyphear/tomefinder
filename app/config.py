@@ -46,3 +46,8 @@ REFRESH_START_DELAY_SECONDS = float(os.environ.get("REFRESH_START_DELAY_SECONDS"
 REFRESH_MAX_PAGES = int(os.environ.get("REFRESH_MAX_PAGES", "30"))
 REFRESH_STOP_AFTER_KNOWN = int(os.environ.get("REFRESH_STOP_AFTER_KNOWN", "500"))
 REFRESH_MATCH_LIMIT = int(os.environ.get("REFRESH_MATCH_LIMIT", "5000"))
+
+# How often downloads are checked against SABnzbd. 0 turns it off.
+WATCH_INTERVAL_SECONDS = float(os.environ.get("WATCH_INTERVAL_SECONDS", "10"))
+# Where finished books are read and listened to (Audiobookshelf).
+LIBRARY_URL = os.environ.get("LIBRARY_URL", "http://10.0.1.155:30067")

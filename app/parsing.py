@@ -19,6 +19,8 @@ of the same string (confirmed live 2026-12-19 - see openlibrary.py).
 
 import re
 
+from app.quality import unwrap_title
+
 # Container/format words that are never part of a real title. Deliberately short:
 # words like "updated" or "expanded" can be genuine title words (e.g. "Boundaries
 # Updated and Expanded"), so a broad stoplist would wrongly eat real titles.
@@ -61,7 +63,7 @@ def is_probably_periodical(raw_title: str) -> bool:
 def _light_clean(raw_title: str) -> str:
     """Shared first pass: strip punctuation noise and the scene-group suffix,
     but keep any " - " structure intact for build_search_query to read."""
-    text = raw_title.replace(".", " ").replace("_", " ").replace(";", " ")
+    text = unwrap_title(raw_title).replace(".", " ").replace("_", " ").replace(";", " ")
     text = re.sub(r"[\[\](){}]", " ", text)
     text = _GROUP_SUFFIX_RE.sub("", text)
     return re.sub(r"\s+", " ", text).strip(" -,")

@@ -14,7 +14,8 @@ import httpx
 from app.config import SABNZBD_API_KEY, SABNZBD_AUDIO_CATEGORY, SABNZBD_CATEGORY, SABNZBD_URL
 
 
-def add_nzb(nzb_bytes: bytes, filename: str, client: httpx.Client, media: str = "ebook") -> None:
+def add_nzb(nzb_bytes: bytes, filename: str, client: httpx.Client, media: str = "ebook") -> "str | None":
+    """Returns SABnzbd's id for the queued job."""
     category = SABNZBD_AUDIO_CATEGORY if media == "audiobook" else SABNZBD_CATEGORY
     resp = client.post(
         f"{SABNZBD_URL}/api",
@@ -26,3 +27,19 @@ def add_nzb(nzb_bytes: bytes, filename: str, client: httpx.Client, media: str = 
     data = resp.json()
     if not data.get("status"):
         raise RuntimeError(f"SABnzbd rejected the NZB: {data}")
+    ids = data.get("nzo_ids") or []
+    return ids[0] if ids else None
+
+
+def lookup(nzo_ids: list, client: httpx.Client) -> "tuple[dict, dict]":
+    """(queue, history) entries for these jobs, keyed by SABnzbd id."""
+    found = []
+    for mode in ("queue", "history"):
+        resp = client.get(
+            f"{SABNZBD_URL}/api",
+            params={"mode": mode, "nzo_ids": ",".join(nzo_ids), "apikey": SABNZBD_API_KEY, "output": "json"},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        found.append({slot["nzo_id"]: slot for slot in resp.json()[mode]["slots"]})
+    return found[0], found[1]

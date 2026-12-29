@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 
 from app.audible import search as audible_search
 from app.audible import split_name
@@ -21,6 +22,7 @@ from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
 from app.parsing import build_search_query, clean_release_title, is_audio_fragment, is_probably_periodical
 from app.prowlarr_client import iter_releases
+from app.quality import is_foreign
 
 
 def _parse_publish_date(value: "str | None"):
@@ -87,18 +89,7 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str)
                     continue
                 known_in_a_row = 0
 
-                release = Release(
-                    media=media,
-                    guid=guid,
-                    indexer_id=item.get("indexerId", 0),
-                    indexer_name=item.get("indexer", "unknown"),
-                    raw_title=raw_title,
-                    cleaned_query=clean_release_title(raw_title),
-                    download_url=item.get("downloadUrl", ""),
-                    size_bytes=item.get("size"),
-                    publish_date=_parse_publish_date(item.get("publishDate")),
-                    status=ReleaseStatus.new,
-                )
+                release = new_release(item, media)
                 session.add(release)
                 added += 1
                 if added % 200 == 0:
@@ -107,6 +98,37 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str)
     finally:
         session.close()
     return {"seen": seen, "added": added, "skipped_periodical": skipped_periodical, "skipped_fragment": skipped_fragment}
+
+
+def new_release(item: dict, media: str) -> "Release | None":
+    """An unsaved Release for an indexer item, or None if it isn't a whole book."""
+    raw_title = item.get("title", "")
+    if is_probably_periodical(raw_title):
+        return None
+    if media == "audiobook" and is_audio_fragment(raw_title, item.get("size")):
+        return None
+    return Release(
+        media=media,
+        guid=item["guid"],
+        indexer_id=item.get("indexerId", 0),
+        indexer_name=item.get("indexer", "unknown"),
+        raw_title=raw_title,
+        cleaned_query=clean_release_title(raw_title),
+        download_url=item.get("downloadUrl", ""),
+        size_bytes=item.get("size"),
+        publish_date=_parse_publish_date(item.get("publishDate")),
+        status=ReleaseStatus.new,
+    )
+
+
+def attach(book: Book, release: Release) -> None:
+    """Puts a release on a card. One English release is enough to show it."""
+    foreign = is_foreign(release.raw_title)
+    if not foreign:
+        book.foreign_only = False
+    elif not book.releases:
+        book.foreign_only = True
+    release.book_id = book.id
 
 
 def _book_from_openlibrary(result) -> Book:
@@ -159,8 +181,68 @@ def _match_audiobook(session, release: Release, client: httpx.Client) -> bool:
             book.published_year = result.published_year
         session.add(book)
         session.flush()
-    release.book_id = book.id
+    attach(book, release)
     return matched
+
+
+def match_release(session, release: Release, client: httpx.Client) -> bool:
+    """Gives a release its card. True if a metadata source recognised it."""
+    if release.media == "audiobook":
+        return _match_audiobook(session, release, client)
+
+    search_query = build_search_query(release.raw_title)
+
+    result = ol_search(search_query, client)
+    source = "openlibrary"
+
+    if not result or result.confidence < MATCH_CONFIDENCE_THRESHOLD:
+        gb_result = gb_search(search_query, client)
+        if gb_result and (not result or gb_result.confidence > result.confidence):
+            result = gb_result
+            source = "googlebooks"
+
+    if result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD:
+        if source == "openlibrary":
+            book = (
+                session.query(Book)
+                .filter_by(open_library_key=result.key)
+                .one_or_none()
+            )
+            if not book:
+                book = _book_from_openlibrary(result)
+                session.add(book)
+                session.flush()
+        else:
+            book = (
+                session.query(Book)
+                .filter_by(google_books_id=result.volume_id)
+                .one_or_none()
+            )
+            if not book:
+                book = _book_from_googlebooks(result)
+                session.add(book)
+                session.flush()
+        found = True
+    else:
+        dedupe_key = release.cleaned_query.strip().lower()
+        book = session.query(Book).filter_by(dedupe_key=dedupe_key).one_or_none()
+        if not book:
+            book = Book(
+                dedupe_key=dedupe_key,
+                media=release.media,
+                title=release.cleaned_query or release.raw_title,
+                author=None,
+                cover_url=None,
+                summary=None,
+                category=None,
+                confidence=0.0,
+            )
+            session.add(book)
+            session.flush()
+        found = False
+
+    attach(book, release)
+    return found
 
 
 def match_unmatched_releases(limit: int = 200) -> dict:
@@ -198,67 +280,14 @@ def _match(limit: int) -> dict:
         )
         with httpx.Client() as client:
             for release in releases:
-                if release.media == "audiobook":
-                    if _match_audiobook(session, release, client):
+                try:
+                    if match_release(session, release, client):
                         matched += 1
                     else:
                         bare += 1
                     session.commit()
-                    continue
-
-                search_query = build_search_query(release.raw_title)
-
-                result = ol_search(search_query, client)
-                source = "openlibrary"
-
-                if not result or result.confidence < MATCH_CONFIDENCE_THRESHOLD:
-                    gb_result = gb_search(search_query, client)
-                    if gb_result and (not result or gb_result.confidence > result.confidence):
-                        result = gb_result
-                        source = "googlebooks"
-
-                if result and result.confidence >= MATCH_CONFIDENCE_THRESHOLD:
-                    if source == "openlibrary":
-                        book = (
-                            session.query(Book)
-                            .filter_by(open_library_key=result.key)
-                            .one_or_none()
-                        )
-                        if not book:
-                            book = _book_from_openlibrary(result)
-                            session.add(book)
-                            session.flush()
-                    else:
-                        book = (
-                            session.query(Book)
-                            .filter_by(google_books_id=result.volume_id)
-                            .one_or_none()
-                        )
-                        if not book:
-                            book = _book_from_googlebooks(result)
-                            session.add(book)
-                            session.flush()
-                    matched += 1
-                else:
-                    dedupe_key = release.cleaned_query.strip().lower()
-                    book = session.query(Book).filter_by(dedupe_key=dedupe_key).one_or_none()
-                    if not book:
-                        book = Book(
-                            dedupe_key=dedupe_key,
-                            media=release.media,
-                            title=release.cleaned_query or release.raw_title,
-                            author=None,
-                            cover_url=None,
-                            summary=None,
-                            category=None,
-                            confidence=0.0,
-                        )
-                        session.add(book)
-                        session.flush()
-                    bare += 1
-
-                release.book_id = book.id
-                session.commit()
+                except IntegrityError:  # a live search added the same card
+                    session.rollback()
     finally:
         session.close()
     return {"matched": matched, "bare": bare}
