@@ -19,7 +19,7 @@ from app.db import SessionLocal
 from app.googlebooks import search as gb_search
 from app.models import Book, Release, ReleaseStatus
 from app.openlibrary import search as ol_search
-from app.parsing import build_search_query, clean_release_title, is_probably_periodical
+from app.parsing import build_search_query, clean_release_title, is_audio_fragment, is_probably_periodical
 from app.prowlarr_client import iter_releases
 
 
@@ -54,6 +54,7 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str)
     added = 0
     seen = 0
     skipped_periodical = 0
+    skipped_fragment = 0
     known_in_a_row = 0
     # Pages shift while new releases arrive, so the same guid can come round
     # twice, and autoflush is off: the query below would not see the first one.
@@ -66,6 +67,10 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str)
                 raw_title = item.get("title", "")
                 if is_probably_periodical(raw_title):
                     skipped_periodical += 1
+                    continue
+
+                if media == "audiobook" and is_audio_fragment(raw_title, item.get("size")):
+                    skipped_fragment += 1
                     continue
 
                 guid = item["guid"]
@@ -101,7 +106,7 @@ def _ingest(max_pages: "int | None", stop_after_known: "int | None", media: str)
         session.commit()
     finally:
         session.close()
-    return {"seen": seen, "added": added, "skipped_periodical": skipped_periodical}
+    return {"seen": seen, "added": added, "skipped_periodical": skipped_periodical, "skipped_fragment": skipped_fragment}
 
 
 def _book_from_openlibrary(result) -> Book:

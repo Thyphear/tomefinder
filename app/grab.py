@@ -12,8 +12,9 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.matching import normalize
-from app.models import Release, ReleaseStatus
+from app.models import Book, Release, ReleaseStatus
 from app.naming import canonical_name
+from app.parsing import is_audio_fragment
 from app.prowlarr_client import ReleaseExpired, fetch_nzb, refresh_download_url
 from app.sabnzbd_client import add_nzb
 
@@ -40,6 +41,23 @@ def reset_not_found_releases(session: Session) -> int:
     )
     session.commit()
     return count
+
+
+def purge_audio_fragments(session: Session) -> int:
+    """Drops stored audiobook fragments that were never tried, and any card
+    left with nothing behind it.
+    """
+    query = session.query(Release).filter(Release.media == "audiobook", Release.status == ReleaseStatus.new)
+    junk = [r for r in query if is_audio_fragment(r.raw_title, r.size_bytes)]
+    book_ids = {r.book_id for r in junk if r.book_id}
+    for release in junk:
+        session.delete(release)
+    session.flush()
+    for book_id in book_ids:
+        if not session.query(Release.id).filter(Release.book_id == book_id).first():
+            session.query(Book).filter(Book.id == book_id).delete(synchronize_session=False)
+    session.commit()
+    return len(junk)
 
 
 def blacklist_dead_releases(session: Session) -> int:

@@ -115,3 +115,19 @@ def build_search_query(raw_title: str) -> str:
 
     candidate = re.sub(r"\s+", " ", candidate).strip(" -,")
     return _drop_noise_words(candidate)
+
+
+_PART_COUNTER_RE = re.compile(r"[\[(]\s*0*\d+\s*/\s*0*(\d+)\s*[\])]")
+_LOOSE_TRACK_RE = re.compile(r"\s\d+-\d{2}\.(mp3|m4a)$", re.IGNORECASE)
+
+
+def is_audio_fragment(title: str, size: "int | None") -> bool:
+    """One scrap of a multipart audiobook post, listed as if it were the book."""
+    if not size:
+        return False
+    if size < 10_000_000:
+        return True
+    if size >= 100_000_000:
+        return False
+    part = _PART_COUNTER_RE.search(title)
+    return bool(part and int(part.group(1)) > 1) or bool(_LOOSE_TRACK_RE.search(title))

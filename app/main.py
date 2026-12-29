@@ -14,6 +14,7 @@ from app.grab import (
     canonical_name_for_release,
     grab_book,
     handle_webhook,
+    purge_audio_fragments,
     redact,
     reset_forbidden_releases,
     reset_not_found_releases,
@@ -31,6 +32,7 @@ def on_startup() -> None:
         reset_forbidden_releases(session)
         reset_not_found_releases(session)
         blacklist_dead_releases(session)
+        purge_audio_fragments(session)
     scheduler.start()
 
 

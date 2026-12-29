@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.crawl import _parse_publish_date
 from app.grab import _do_grab
 from app.models import Book, Release, ReleaseStatus
-from app.parsing import clean_release_title
+from app.parsing import clean_release_title, is_audio_fragment
 from app.prowlarr_client import ReleaseExpired, find_release, search_releases
 
 FORMATS = ("epub", "azw3", "mobi", "pdf", "azw", "cbz", "cbr", "djvu")
@@ -54,6 +54,9 @@ def list_releases(session: Session, book: Book, query: str, client: httpx.Client
     }
     rows = {}
     for i in items:
+        if (book.media == "audiobook" and i["guid"] not in stored
+                and is_audio_fragment(i.get("title", ""), i.get("size"))):
+            continue
         rows[i["guid"]] = _row(
             i["guid"], i.get("indexerId", 0), i.get("indexer", "unknown"), i.get("title", ""),
             i.get("size"), _parse_publish_date(i.get("publishDate")), stored.get(i["guid"]),
